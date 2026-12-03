@@ -192,11 +192,15 @@ impl HashGroupedOrderRule {
         }
         let required = plan.required_input_ordering();
         let preserved = plan.maintains_input_order();
-        let observes_limit = plan.fetch().is_some()
-            || matches!(
-                plan.limit_behavior(),
-                LimitBehavior::Limit { skip, fetch } if skip > 0 || fetch.is_some()
-            );
+        // Only single-partition limits observe a deterministic key order; multi-partition
+        // per-partition `fetch` beneath an unordered coalesce stays unordered unless an
+        // ordered ancestor sets `keep`.
+        let observes_limit = plan.output_partitioning().partition_count() <= 1
+            && (plan.fetch().is_some()
+                || matches!(
+                    plan.limit_behavior(),
+                    LimitBehavior::Limit { skip, fetch } if skip > 0 || fetch.is_some()
+                ));
         let union_ordered = plan.is::<UnionExec>() && plan.output_ordering().is_some();
         let replacements = children
             .into_iter()
@@ -211,7 +215,9 @@ impl HashGroupedOrderRule {
             })
             .collect::<Result<Vec<_>>>()?;
         let plan = replace_children_if_necessary(plan, replacements)?;
-        Ok(self.rewrite_node_with_order(plan, keep)?.data)
+        Ok(self
+            .rewrite_node_with_order(plan, keep || observes_limit)?
+            .data)
     }
 
     fn rewrite_node_with_order(

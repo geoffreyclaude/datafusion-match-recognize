@@ -61,6 +61,8 @@ struct WireMatchRecognizePatternExec {
     compact_paths_disabled: bool,
     raw_float_groups: bool,
     candidate_start_core_rows: Option<NonZeroUsize>,
+    fetch: Option<usize>,
+    single_partition_fetch: bool,
 }
 
 fn clamp_limits(
@@ -84,6 +86,8 @@ pub(crate) fn encode_pattern_exec(
     policy: PlannedRuntimePolicy,
     raw_float_groups: bool,
     candidate_start_core_rows: Option<NonZeroUsize>,
+    fetch: Option<usize>,
+    single_partition_fetch: bool,
     ctx: &ExecutionPlanEncodeCtx<'_>,
 ) -> Result<PhysicalPlanNode> {
     let layout = bound.layout();
@@ -108,6 +112,8 @@ pub(crate) fn encode_pattern_exec(
         compact_paths_disabled: policy.compact_paths_disabled(),
         raw_float_groups,
         candidate_start_core_rows,
+        fetch,
+        single_partition_fetch,
     };
     ctx.extension_node::<MatchRecognizePatternExec>(
         tables.finish(&wire)?,
@@ -186,11 +192,18 @@ impl ExtensionPlanFromProto for MatchRecognizePatternExec {
         if wire.candidate_start_core_rows.is_some() {
             policy = policy.for_halo();
         }
+        if wire.single_partition_fetch && wire.fetch.is_none() {
+            return datafusion::common::plan_err!(
+                "MatchRecognizePatternExec cannot set single_partition_fetch without fetch"
+            );
+        }
         Ok(Arc::new(MatchRecognizePatternExec::from_proto_parts(
             bound,
             policy,
             wire.raw_float_groups,
             wire.candidate_start_core_rows,
+            wire.fetch,
+            wire.single_partition_fetch,
         )))
     }
 }

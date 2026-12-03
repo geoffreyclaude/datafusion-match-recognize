@@ -825,6 +825,7 @@ async fn static_compute_timing_excludes_upstream_polls_and_suspension() -> Resul
             candidate_start_core_rows: None,
             output_batch_size: None,
             flush_threshold: 1024,
+            fetch: None,
             config: Default::default(),
             metrics_set: metrics.clone(),
             task_context: Arc::new(datafusion::execution::TaskContext::default()),

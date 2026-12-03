@@ -47,6 +47,7 @@ input and prepares packed `DOWN` and `UP` membership. It reads the selected
 | `static_input=PackedNavigation` | The matcher binds row expressions and eligible PREV/NEXT values over the ordered partition. This also applies to the static symbols of a mixed DEFINE program. |
 | `lane_scan=[generic:<reason>]` | A Lane preparation check declined; another strategy handles the query. |
 | `selected_summaries=[...]` | Matcher-owned path counts (`DirectCount`), input and match-metadata endpoints (`DirectEdge`), typed input reductions (`DirectSliceAgg`) and reductions with a matching DEFINE register (`DirectRegister`). |
+| `fetch=<N>` | Pushed-down per-partition `LIMIT` bound; matching stops early once `<N>` output rows are emitted (omitted when unbounded). |
 
 All queries share matcher metrics and output summaries. Stateful plans
 can also show register writers, state tiers, managed DEFINE aggregates, and

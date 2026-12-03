@@ -64,6 +64,7 @@ pub(crate) fn match_aware_stream(
         candidate_start_core_rows,
         output_batch_size,
         flush_threshold,
+        fetch: _,
         config,
         metrics_set,
         task_context,

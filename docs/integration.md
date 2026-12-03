@@ -166,14 +166,14 @@ using DataFusion's `ProtoDecoderRegistry`:
   multiple row groups), DataFusion's local `EnforceDistribution` omits
   `CoalescePartitionsExec` / `RepartitionExec(Hash)` beneath operators that
   require `SinglePartition` (unpartitioned `MatchRecognizePatternExec`,
-  `HaloChunkExec`, `HaloFinalizeExec`) or `KeyPartitioned`. If a distributed
-  planner scales that leaf scan across multiple tasks within the same stage,
-  it splits rows across workers without shuffling or coalescing first. Pin
-  such stages to one task with a `DesiredTaskCountHandler` (carving out
-  broadcast build children — `BroadcastExec`, `NetworkBroadcastExec`, or a
-  fetch-free `CoalescePartitionsExec` directly wrapping one — so broadcast
-  joins keep multi-task parallelism and remain compatible with multi-task
-  probe stages):
+  `HaloChunkExec`, `HaloFinalizeExec`) or `KeyPartitioned`. Likewise, when
+  `LimitPushdown` absorbs a global `LIMIT` into a 1-partition operator
+  (`fetch().is_some()`), no outer `GlobalLimitExec` or
+  `CoalescePartitionsExec(fetch)` remains to cap rows across tasks. Pin such
+  stages to one task with a `DesiredTaskCountHandler` (carving out broadcast
+  build children — `BroadcastExec`, `NetworkBroadcastExec`, or a fetch-free
+  `CoalescePartitionsExec` directly wrapping one — so broadcast joins keep
+  multi-task parallelism and remain compatible with multi-task probe stages):
 
   ```rust
   use datafusion::physical_expr::Partitioning;
@@ -215,12 +215,99 @@ using DataFusion's `ProtoDecoderRegistry`:
                   !matches!(child.output_partitioning(), Partitioning::Hash(_, _))
               }
           });
-      needs_single_task.then(|| Ok(DesiredTaskCountEventResponse::exactly_one()))
+      let absorbs_global_limit = ev.plan.fetch().is_some()
+          && ev.plan.output_partitioning().partition_count() <= 1;
+      (needs_single_task || absorbs_global_limit)
+          .then(|| Ok(DesiredTaskCountEventResponse::exactly_one()))
   }
   ```
 
   Attach it on the coordinator builder via
   `.with_distributed_desired_task_count_handler(distribution_task_count_guard)`.
+
+### Upstream `datafusion-distributed` follow-ups
+
+This extension keeps distributed task sizing out of `match-recognize` (no
+duplicated cluster-size config knob and no consumer-side `unbounded()` fan-out
+hack). With the correctness guard above, all `MATCH_RECOGNIZE` and Halo queries
+produce exact single-node results on `datafusion-distributed` `6.0.0`, while
+leaving the following small upstream `datafusion-distributed` improvements to
+remove the guard and unlock full multi-worker Halo sizing natively:
+
+1. **Enforce `ExecutionPlan::input_distribution_requirements()` and absorbed
+   `fetch()` in `inject_network_boundaries` (correctness — removes the guard).**
+   - *Current gap:* `inject_network_boundaries` checks concrete built-in nodes
+     (`CoalescePartitionsExec`, `SortPreservingMergeExec`, specific join modes)
+     rather than DataFusion's generic distribution and fetch traits. When a
+     single-file multi-row-group Parquet scan has 1 local partition, DataFusion
+     omits local shuffles/coalesces beneath `SinglePartition` or
+     `KeyPartitioned` operators and lets `LimitPushdown` absorb a global
+     `LIMIT` into a 1-partition `MatchRecognizePatternExec`; `datafusion-distributed`
+     then scales that leaf stage across multiple workers without shuffling or
+     capping rows across tasks.
+   - *Upstream change:* Constrain any node requiring `Distribution::SinglePartition`
+     (excluding broadcast build children: `BroadcastExec`, `NetworkBroadcastExec`,
+     or a fetch-free `CoalescePartitionsExec` directly wrapping one), requiring
+     `KeyPartitioned`/`HashPartitioned` over a non-`Hash` child, or reporting
+     `fetch().is_some()` with `output_partitioning().partition_count() <= 1` to
+     `TaskCountAnnotation::exact(1, inherited_soft)`. This removes
+     `distribution_task_count_guard` for all DataFusion extension operators.
+
+2. **Preserve `TaskCountAnnotation::exact(1, soft)` across `NetworkShuffleExec`
+   and expose cluster/stats context on `DesiredTaskCountEvent` (proportional
+   unpartitioned Halo fan-out).**
+   - *Current gap:* `CardinalityBasedNetworkBoundaryBuilder` clamps
+     `producer_soft_count = tc.soft.min(input_stage.tasks as f64)`. When a
+     single-task producer such as unpartitioned `HaloChunkExec` feeds a
+     `RepartitionExec(Hash)` shuffle, `input_stage.tasks == 1` collapses
+     `producer_soft_count` to `<= 1.0` even if the producer supplied a higher
+     `soft` estimate. As a result, `prepare_network_boundaries` elides the
+     1-to-1 shuffle and runs unpartitioned Halo on one worker (correct, using
+     that worker's local `target_partitions` cores, but not fanned out across
+     workers). Working around this by returning `unbounded()` on the consumer
+     stage over-allocates idle tasks on large clusters when only a few chunks
+     exist, and `DesiredTaskCountEvent` currently exposes only `&SessionConfig`
+     (neither `max_tasks` nor a `StatisticsRegistry`).
+   - *Upstream change:* Do not clamp `tc.soft` down to `input_stage.tasks` when
+     propagating a `TaskCountAnnotation::exact(1, soft)` through
+     `NetworkShuffleExec` (matching `TaskCountAnnotation::exact`'s documented
+     purpose for `soft`), and pass `max_tasks` (plus optional statistics
+     context) on `DesiredTaskCountEvent`. A chunking producer can then request
+     proportional downstream tasks (`estimated_chunks / target_partitions`).
+
+3. **Interior-node post-task-count rewrite hook or cluster-parallelism
+   visibility before local planning (adaptive Halo `core_rows` sizing without
+   a duplicate config knob).**
+   - *Current gap:* `MatchRecognizeQueryPlanner` runs before
+     `DistributedQueryPlanner` and has no dependency on `datafusion-distributed`,
+     so it cannot observe `WorkerResolver::get_urls()` or
+     `DistributedConfig::max_tasks_per_stage`. Meanwhile,
+     `ScaleUpLeafNodeHandler` fires only on leaf nodes
+     (`plan.children().is_empty()`). Because local planning only sees local
+     `target_partitions`, Halo uses `parallel_no_partition_min_rows_per_task`
+     directly instead of shrinking `core_rows` for larger clusters (and
+     multi-file pre-sorted inputs with `file_count > target_partitions` drop
+     `output_ordering` during local file-group packing before distributed
+     splitting).
+   - *Upstream change:* Provide either a stage/interior-node rewrite hook once
+     the stage's resolved task count (or downstream consumer task count) is
+     known, or expose effective cluster parallelism to inner planners so
+     operators like `HaloChunkExec` can size `core_rows` from actual worker
+     slots rather than a stale user-configured knob.
+
+4. **Extensible operator complexity hook for `dynamic_task_count` (accurate
+   CPU-weighted sizing for stateful matching).**
+   - *Current gap:* In static mode, leaf task counts depend solely on compressed
+     file bytes (`file_scan_config_bytes_per_partition`, default 16 MiB), which
+     packs millions of narrow rows into one partition for CPU-heavy NFA
+     matching. In dynamic mode (`dynamic_task_count = true`), `complexity_cpu`
+     and `complexity_memory` dispatch over a closed list of built-in DataFusion
+     operators and fall back to `Linear(AllOutputColumns)` for extension nodes,
+     under-estimating selective `MatchRecognizePatternExec` stages (for
+     example, 1M input rows producing 20 output rows).
+   - *Upstream change:* Add a custom operator complexity/cost handler following
+     `datafusion-distributed`'s existing `EventHandlerChain` pattern so
+     extension operators can report input-proportional CPU and memory cost.
 
 ## Diagnose integration failures
 
