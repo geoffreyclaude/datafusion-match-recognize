@@ -138,6 +138,7 @@ fn explicit_edge_classifier(filter: &Expr) -> Option<Option<&str>> {
 
 /// Matcher metadata read at the first or last selected occurrence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum MetadataEndpoint {
     /// Name of the assigned symbol. An empty match has no classifier.
     Classifier { last: bool },

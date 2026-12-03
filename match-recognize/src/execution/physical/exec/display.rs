@@ -77,7 +77,7 @@ impl MatchPlanDisplay {
         }
     }
 
-    pub(super) fn symbol_execution_paths(&self) -> &[String] {
+    pub(crate) fn symbol_execution_paths(&self) -> &[String] {
         &self.symbol_execution_paths
     }
 
@@ -95,7 +95,7 @@ impl MatchPlanDisplay {
         }
     }
 
-    pub(super) fn pattern(&self) -> &crate::core::Pattern {
+    pub(crate) fn pattern(&self) -> &crate::core::Pattern {
         &self.pattern
     }
 

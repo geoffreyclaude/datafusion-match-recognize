@@ -145,6 +145,7 @@ impl RoutedPredicate {
 
 /// How a DataFusion accumulator receives one accepted matcher row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum AccumulatorInputMode {
     /// Pass the aggregate's ordinary argument batch to DataFusion.
     Batch,

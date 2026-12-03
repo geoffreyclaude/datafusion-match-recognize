@@ -18,15 +18,15 @@
 pub(in crate::execution) mod classification;
 // Retain the import used by the compact-input adapter; binding lives in classification.
 use classification as stateful_classification;
-pub(in crate::execution) mod exec;
+pub(crate) mod exec;
 mod fixed_prefixes;
-mod halo;
+pub(crate) mod halo;
 pub(in crate::execution) mod navigation;
 pub(in crate::execution) mod planner;
 mod properties;
 pub(crate) mod running_window;
 pub(in crate::execution) mod statistical_absence;
-pub(in crate::execution) mod virtual_input;
+pub(crate) mod virtual_input;
 
 pub(crate) use exec::{MatchRecognizePatternExec, PartitionRetention};
 pub use exec::{match_recognize_grouped_order_rule, try_absorb_synthetic_row_filter};

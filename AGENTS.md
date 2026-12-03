@@ -22,6 +22,7 @@ through planning and execution.
 | Slow queries, route selection, benchmarks | [plans and metrics](docs/explain.md), [benchmarking guide](docs/workflows/benchmarking.md) |
 | Dependencies, public API, registration, packaging | [integration](docs/integration.md), [`datafusion-match-recognize`](match-recognize/README.md), [publication](docs/workflows/publication_checklist.md) |
 | Programmatic planning and Substrait | [programmatic planning](match-recognize/src/planning/README.md#build-a-plan-without-match_recognize-sql), [Substrait reference](docs/substrait/README.md) |
+| Physical-plan protobuf codecs and distributed execution | [distributed integration](docs/integration.md#run-with-a-distributed-planner), [`match-recognize` proto](match-recognize/src/proto/mod.rs), [`hash-grouped-order` proto](hash-grouped-order/src/proto.rs) |
 | Tests and developer commands | [CLI reference](match-recognize-devtools/src/cli/README.md), [SQL test files](match-recognize-testing-e2e/test_files/README.md) |
 | Documentation and diagrams | [diagram guide](docs/diagrams/README.md) |
 
@@ -62,6 +63,7 @@ route tests for planner choices, and controlled Rust tests for state lifetimes.
 | Realistic workloads, skew, memory, concurrency | `cargo test -p match-recognize-testing-e2e --test e2e upstream_count_ordering:: workload_regressions::` |
 | Changes spanning direct predicates and register state | `cargo test -p datafusion-match-recognize --all-features` |
 | Cross-engine compatibility (Trino / DuckDB) | `cargo sqltest --trino compatibility benchmarks` / `cargo sqltest --duckdb compatibility benchmarks` |
+| Physical-plan protobuf codecs / distributed E2E | `cargo test -p datafusion-hash-grouped-order --features proto --test proto_roundtrip` / `cargo test -p datafusion-match-recognize --features proto --test proto_roundtrip` / `cargo test -p match-recognize-testing-e2e --test e2e distributed_e2e::` |
 | Markdown and local links | `lychee '**/*.md'` |
 
 Use `cargo sqltest <path>` on one file or the narrowest directory under

@@ -2549,3 +2549,272 @@ async fn streaming_match_window_reports_baseline_metrics_and_cardinality() -> Re
     }
     Ok(())
 }
+
+#[cfg(all(feature = "sql", feature = "proto"))]
+#[tokio::test]
+async fn filtered_window_agg_respects_boundary_and_forwards_plan_contracts() -> Result<()>
+{
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::datasource::MemTable;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::functions_aggregate::count::count_udaf;
+    use datafusion::logical_expr::{WindowFrame, WindowFunctionDefinition};
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
+    use datafusion::physical_plan::execution_plan::InputOrderMode;
+    use datafusion::physical_plan::windows::{
+        BoundedWindowAggExec, create_window_expr, schema_add_window_field,
+    };
+    use datafusion::prelude::SessionConfig;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 1, 1])),
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Int64Array::from(vec![10, 30, 20])),
+        ],
+    )?;
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(1)),
+    )?;
+    ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![vec![batch]])?))?;
+
+    let plan = ctx
+        .sql(
+            "SELECT k, ts, val, mn FROM t MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts MEASURES MATCH_NUMBER() AS mn
+                 ALL ROWS PER MATCH WITH UNMATCHED ROWS PATTERN (A B)
+                 DEFINE A AS val < 20, B AS val >= 20
+             )",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let mut matcher_exec = None;
+    plan.apply(|node| {
+        if node.name() == "MatchRecognizePatternExec" {
+            matcher_exec = Some(Arc::clone(node));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let matcher_exec = matcher_exec.expect("MatchRecognizePatternExec");
+    let m_schema = matcher_exec.schema();
+    let val_idx = m_schema.index_of("val")?;
+    let val_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("val", val_idx));
+    let fun = WindowFunctionDefinition::AggregateUDF(count_udaf());
+    let extended =
+        schema_add_window_field(&[Arc::clone(&val_col)], &m_schema, &fun, "cnt")?;
+    let win_expr = create_window_expr(
+        &fun,
+        "cnt".to_string(),
+        &[Arc::clone(&val_col)],
+        &[],
+        &[PhysicalSortExpr::new_default(val_col).desc()],
+        Arc::new(WindowFrame::new(Some(false))),
+        extended,
+        false,
+        false,
+        None,
+    )?;
+    let inner: Arc<dyn ExecutionPlan> = Arc::new(BoundedWindowAggExec::try_new(
+        vec![win_expr],
+        Arc::clone(&matcher_exec),
+        InputOrderMode::Sorted,
+        false,
+    )?);
+    let filtered = Arc::new(FilteredWindowAggExec::new(
+        Arc::clone(&inner),
+        vec![None],
+        vec![false],
+    ));
+
+    // A general FilteredWindowAggExec with non-matching ordering must act as a boundary.
+    assert!(admission::matcher(filtered.as_ref()).is_none());
+
+    // Distribution and property-preserving child replacement must forward to `inner`.
+    #[allow(deprecated)]
+    {
+        assert_eq!(
+            format!("{:?}", filtered.required_input_distribution()),
+            format!("{:?}", inner.required_input_distribution())
+        );
+        let kept = Arc::clone(&filtered)
+            .with_new_children_and_same_properties(vec![Arc::clone(&matcher_exec)])?;
+        assert!(Arc::ptr_eq(kept.properties(), filtered.properties()));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn unbounded_filtered_window_keeps_streaming_parity() -> Result<()> {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::common::tree_node::TreeNode;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::logical_expr::col;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::streaming::PartitionStream;
+    use datafusion::prelude::SessionConfig;
+
+    #[derive(Debug)]
+    struct InfiniteRowStream {
+        schema: SchemaRef,
+        batch: RecordBatch,
+    }
+
+    impl PartitionStream for InfiniteRowStream {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let batch = self.batch.clone();
+            let stream = futures::stream::iter(vec![Ok(batch.clone()), Ok(batch)]);
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                stream,
+            ))
+        }
+    }
+
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(1)),
+    )?;
+
+    // 1. Plain non-MATCH_RECOGNIZE unbounded stream with a column named
+    //    `__mr_match_number` must not be wrapped by `MatchWindow`.
+    let plain_schema = Arc::new(Schema::new(vec![
+        Field::new("__mr_match_number", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let plain_batch = RecordBatch::try_new(
+        Arc::clone(&plain_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 1, 2, 2])),
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+        ],
+    )?;
+    let plain_table = StreamingTable::try_new(
+        Arc::clone(&plain_schema),
+        vec![Arc::new(InfiniteRowStream {
+            schema: plain_schema,
+            batch: plain_batch,
+        })],
+    )?
+    .with_infinite_table(true)
+    .with_sort_order(vec![
+        col("__mr_match_number").sort(true, false),
+        col("ts").sort(true, false),
+    ]);
+    ctx.register_table("plain_stream", Arc::new(plain_table))?;
+
+    let plain_plan = ctx
+        .sql(
+            "SELECT __mr_match_number, ts,
+                    SUM(val) FILTER (WHERE val > 10) OVER (
+                        PARTITION BY __mr_match_number ORDER BY ts
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                    ) AS s
+             FROM plain_stream LIMIT 4",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert!(
+        !plain_plan.exists(|n| Ok(n.is::<SortExec>()))?,
+        "plain unbounded stream regressed to SortExec:\n{}",
+        datafusion::physical_plan::displayable(plain_plan.as_ref()).indent(true)
+    );
+    let plain_rows: usize = ctx
+        .sql(
+            "SELECT __mr_match_number, ts,
+                    SUM(val) FILTER (WHERE val > 10) OVER (
+                        PARTITION BY __mr_match_number ORDER BY ts
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                    ) AS s
+             FROM plain_stream LIMIT 4",
+        )
+        .await?
+        .collect()
+        .await?
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(plain_rows, 4);
+
+    // 2. Unbounded MATCH_RECOGNIZE stream with an outer filtered fallback window
+    //    referencing `__mr_match_number` (wrapped in `FilteredWindowAggExec`
+    //    under `proto`) must choose a fitting `InputOrderMode` without `SortExec`.
+    let mr_schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let mr_batch = RecordBatch::try_new(
+        Arc::clone(&mr_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            Arc::new(Int64Array::from(vec![10, 30, 10, 40])),
+        ],
+    )?;
+    let mr_table = StreamingTable::try_new(
+        Arc::clone(&mr_schema),
+        vec![Arc::new(InfiniteRowStream {
+            schema: mr_schema,
+            batch: mr_batch,
+        })],
+    )?
+    .with_infinite_table(true)
+    .with_sort_order(vec![col("ts").sort(true, false)]);
+    ctx.register_table("mr_stream", Arc::new(mr_table))?;
+
+    let mr_sql = "SELECT ts, __mr_match_number,
+                         SUM(val) FILTER (WHERE val > 10) OVER (
+                             PARTITION BY val, __mr_match_number ORDER BY ts
+                             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                         ) AS s
+                  FROM (
+                      SELECT ts, val, mn AS __mr_match_number FROM mr_stream MATCH_RECOGNIZE (
+                          ORDER BY ts
+                          MEASURES MATCH_NUMBER() AS mn
+                          ALL ROWS PER MATCH
+                          PATTERN (A B)
+                          DEFINE A AS val < 20, B AS val >= 20
+                      )
+                  ) LIMIT 4";
+    let mr_plan = ctx.sql(mr_sql).await?.create_physical_plan().await?;
+    assert!(
+        !mr_plan.exists(|n| Ok(n.is::<SortExec>()))?,
+        "unbounded MATCH_RECOGNIZE filtered window regressed to SortExec:\n{}",
+        datafusion::physical_plan::displayable(mr_plan.as_ref()).indent(true)
+    );
+    #[cfg(feature = "proto")]
+    assert!(
+        mr_plan.exists(|n| Ok(n.is::<FilteredWindowAggExec>()))?,
+        "expected FilteredWindowAggExec in proto plan:\n{}",
+        datafusion::physical_plan::displayable(mr_plan.as_ref()).indent(true)
+    );
+    let mr_rows: usize = ctx
+        .sql(mr_sql)
+        .await?
+        .collect()
+        .await?
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(mr_rows, 4);
+    Ok(())
+}

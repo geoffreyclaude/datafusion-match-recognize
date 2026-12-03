@@ -230,6 +230,7 @@ pub fn managed_aggregate_col_name(id: usize) -> String {
 
 /// The Boolean position in which a static predicate can short-circuit evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum StaticPredicateKind {
     /// A false predicate short-circuits the AND condition and rejects the symbol.
     BooleanAnd,

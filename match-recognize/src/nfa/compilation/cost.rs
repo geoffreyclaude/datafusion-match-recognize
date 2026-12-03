@@ -28,6 +28,11 @@ pub(crate) const METRIC_EPSILON_CLOSURE_ENTRIES: &str = "epsilon closure entries
 
 /// User-configurable limits for MATCH_RECOGNIZE NFA compilation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct PatternCompileLimits {
     /// Maximum deduplicated branches that a `PERMUTE(...)` pattern may expand into.
     pub max_permute_branches: usize,

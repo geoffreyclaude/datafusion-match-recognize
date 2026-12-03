@@ -150,6 +150,7 @@ evaluation lives in `match-recognize/src/execution/deferred/`.
 | Install the extension and its optimizer rules | [Crate root](../match-recognize/README.md) |
 | Adapt and bind SQL | [SQL](../match-recognize/src/sql/README.md) |
 | Import or export a source request | [Substrait](../match-recognize/src/substrait/README.md) |
+| Serialize physical plans for distributed execution | [Proto codecs](../match-recognize/src/proto/mod.rs), [hash-grouped-order proto](../hash-grouped-order/src/proto.rs) |
 | Build logical and physical programs | [Planning](../match-recognize/src/planning/README.md) |
 | Simplify patterns and compile the NFA | [NFA](../match-recognize/src/nfa/README.md) |
 | Order Arrow rows within partition keys | [Hash-grouped order](../hash-grouped-order/README.md) |

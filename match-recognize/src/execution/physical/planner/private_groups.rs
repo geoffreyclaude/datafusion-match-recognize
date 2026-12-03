@@ -35,7 +35,7 @@ pub(super) struct PhysicalMatchOutput {
 }
 
 impl PhysicalMatchOutput {
-    fn try_new(matcher: MatchRecognize) -> Result<Self> {
+    pub(super) fn try_new(matcher: MatchRecognize) -> Result<Self> {
         let mut fields = matcher
             .schema()
             .iter()

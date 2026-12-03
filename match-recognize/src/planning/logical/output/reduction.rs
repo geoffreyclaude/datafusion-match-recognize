@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 /// Reduction over an original primitive input column in match order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum SelectedReductionOp {
     /// Number of selected, non-NULL values.
     Count,
