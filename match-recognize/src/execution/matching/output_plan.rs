@@ -549,8 +549,25 @@ impl ExecutableOutputPlan {
                 "MATCH_RECOGNIZE private passthrough must be the final input column"
             );
         }
+        self.with_appended_passthroughs(input_schema, &[input_index], automaton)
+    }
+
+    pub(crate) fn with_appended_passthroughs(
+        &self,
+        input_schema: &Schema,
+        input_indices: &[usize],
+        automaton: &CompiledAutomaton,
+    ) -> Result<Arc<Self>> {
+        for &input_index in input_indices {
+            if input_index >= input_schema.fields().len() {
+                return internal_err!(
+                    "MATCH_RECOGNIZE private passthrough index {input_index} exceeds input width {}",
+                    input_schema.fields().len()
+                );
+            }
+        }
         let mut passthrough = self.spec().passthrough_input_indices().to_vec();
-        passthrough.push(input_index);
+        passthrough.extend_from_slice(input_indices);
         let spec = self
             .spec()
             .clone()

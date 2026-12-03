@@ -1196,8 +1196,8 @@ async fn halo_and_config_variants_round_trip() -> Result<()> {
              ) ORDER BY k, mn",
             &[
                 "HaloChunkExec",
-                "HaloFinalizeExec: renumber_match_number=true",
-                "MatchRecognizeBufferExec",
+                "parallel_keyed=true",
+                "HaloFinalizeExec: renumber_match_number=true, parallel_keyed=true",
                 "MatchRecognizePatternExec",
             ][..],
         ),
@@ -1745,5 +1745,182 @@ async fn fetch_pushdown_round_trip() -> Result<()> {
         false,
     )
     .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn parallel_keyed_halo_round_trip() -> Result<()> {
+    use datafusion::common::Statistics;
+    use datafusion::common::stats::{ColumnStatistics, Precision};
+    use datafusion::physical_plan::operator_statistics::{
+        ClosureStatisticsProvider, StatisticsRegistry, StatisticsResult,
+    };
+
+    let mut mr = MatchRecognizeConfig::default();
+    mr.scheduler.parallel_no_partition_min_rows_per_task = 8;
+    let mut cfg = SessionConfig::new().with_target_partitions(16);
+    cfg.options_mut().extensions.insert(mr.clone());
+    let provider = ClosureStatisticsProvider::with_matches(
+        |plan| plan.children().is_empty() && plan.schema().index_of("ts").is_ok(),
+        |plan, _| {
+            let mut stats = Statistics::new_unknown(plan.schema().as_ref());
+            stats.num_rows = Precision::Exact(512);
+            for (key, ndv, nulls) in [("k", 2, 0), ("k1", 1, 32), ("k2", 1, 32)] {
+                if let Ok(idx) = plan.schema().index_of(key) {
+                    stats.column_statistics[idx] = ColumnStatistics::new_unknown()
+                        .with_null_count(Precision::Exact(nulls))
+                        .with_distinct_count(Precision::Exact(ndv));
+                }
+            }
+            Ok(StatisticsResult::Computed(stats.into()))
+        },
+    );
+    let mut registry = StatisticsRegistry::new();
+    registry.register(Arc::new(provider));
+    let ctx = new_match_recognize_context(
+        SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(cfg)
+            .with_statistics_registry(registry),
+    )?;
+    let worker = build_worker_task_ctx(mr, 16)?;
+
+    // 1. Single-key 4-partition pre-sorted table (`skewed_t`).
+    let s1 = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let parts1 = (0..4_i64)
+        .map(|p| {
+            let rows: Vec<_> = (1..=2_i64)
+                .flat_map(|k| {
+                    (0..32_i64).map(move |j| {
+                        let ts = p * 32 + j + 1;
+                        (k, ts, if ts % 2 == 0 { 5 } else { 20 + k })
+                    })
+                })
+                .collect();
+            Ok(vec![RecordBatch::try_new(
+                Arc::clone(&s1),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                ],
+            )?])
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ctx.register_table(
+        "skewed_t",
+        Arc::new(MemTable::try_new(s1, parts1)?.with_sort_order(vec![vec![
+            col("k").sort(true, false),
+            col("ts").sort(true, false),
+        ]])),
+    )?;
+
+    // 2. Composite nullable-key 4-partition pre-sorted table (`skewed_2d`, mixed ASC NULLS FIRST / DESC NULLS LAST).
+    let s2 = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Int64, true),
+        Field::new("k2", DataType::Utf8, true),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let keys2 = [(None, Some("b")), (Some(1), Some("a")), (Some(1), None)];
+    let parts2 = (0..4_i64)
+        .map(|p| {
+            let rows: Vec<_> = keys2
+                .into_iter()
+                .flat_map(|(k1, k2)| {
+                    (0..24_i64).map(move |j| {
+                        let ts = p * 24 + j + 1;
+                        (k1, k2, ts, if ts % 2 == 0 { 5 } else { 25 })
+                    })
+                })
+                .collect();
+            Ok(vec![RecordBatch::try_new(
+                Arc::clone(&s2),
+                vec![
+                    Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.0))),
+                    Arc::new(StringArray::from_iter(rows.iter().map(|r| r.1))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))),
+                ],
+            )?])
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ctx.register_table(
+        "skewed_2d",
+        Arc::new(MemTable::try_new(s2, parts2)?.with_sort_order(vec![vec![
+            col("k1").sort(true, true),
+            col("k2").sort(false, false),
+            col("ts").sort(true, false),
+        ]])),
+    )?;
+
+    let fin_needles: &[&str] = &[
+        "HaloChunkExec:",
+        "parallel_keyed=true",
+        "HaloFinalizeExec: renumber_match_number=true, parallel_keyed=true",
+        "MatchRecognizePatternExec",
+    ];
+    for (label, sql, needles) in [
+        (
+            "keyed_match_number",
+            "SELECT k, mn, first_ts, last_val FROM skewed_t MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts, LAST(val) AS last_val
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) ORDER BY k, mn",
+            fin_needles,
+        ),
+        (
+            "keyed_private_chunk_agg",
+            "SELECT k, first_ts, vals FROM skewed_t MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES FIRST(ts) AS first_ts, ARRAY_AGG(val ORDER BY ts) AS vals
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) ORDER BY k, first_ts",
+            &[
+                "HaloChunkExec:",
+                "parallel_keyed=true",
+                "AggregateExec: mode=Single",
+                "MatchRecognizePatternExec",
+            ][..],
+        ),
+        (
+            "keyed_omitted_key",
+            "SELECT mn, first_ts, last_val FROM skewed_t MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts, LAST(val) AS last_val
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) ORDER BY first_ts, mn, last_val",
+            fin_needles,
+        ),
+        (
+            "composite_nullable_keys",
+            "SELECT k2, mn, first_ts FROM skewed_2d MATCH_RECOGNIZE (
+                 PARTITION BY k1, k2 ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) ORDER BY k2 NULLS LAST, first_ts, mn",
+            fin_needles,
+        ),
+        (
+            "composite_all_rows_skip_next",
+            "SELECT k1, k2, mn, ts, val FROM skewed_2d MATCH_RECOGNIZE (
+                 PARTITION BY k1, k2 ORDER BY ts MEASURES MATCH_NUMBER() AS mn
+                 ALL ROWS PER MATCH AFTER MATCH SKIP TO NEXT ROW PATTERN (A B)
+                 DEFINE A AS val < 10, B AS val >= 20
+             ) ORDER BY k1 NULLS FIRST, k2 DESC NULLS LAST, mn, ts",
+            fin_needles,
+        ),
+    ] {
+        assert_sql_round_trip(&ctx, &worker, sql, needles, false)
+            .await
+            .map_err(|e| {
+                datafusion::common::DataFusionError::Execution(format!("{label}: {e}"))
+            })?;
+    }
     Ok(())
 }

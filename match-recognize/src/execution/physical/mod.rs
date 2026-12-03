@@ -34,7 +34,24 @@ pub use exec::{match_recognize_grouped_order_rule, try_absorb_synthetic_row_filt
 pub(crate) use planner::plan_match_recognize_extension;
 pub use planner::{MatchRecognizeQueryPlanner, match_recognize_extension_planner};
 
+use std::sync::Arc;
+
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
+
+/// Deduplicate physical expressions while preserving their first-seen order.
+pub(super) fn dedup_exprs(exprs: &[Arc<dyn PhysicalExpr>]) -> Vec<Arc<dyn PhysicalExpr>> {
+    let mut unique = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        if !unique
+            .iter()
+            .any(|existing: &Arc<dyn PhysicalExpr>| existing.eq(expr))
+        {
+            unique.push(Arc::clone(expr));
+        }
+    }
+    unique
+}
 
 /// Whether `plan` itself is this crate's `MATCH_RECOGNIZE` physical operator.
 ///
@@ -43,4 +60,14 @@ use datafusion::physical_plan::ExecutionPlan;
 /// part of a complete no-partition execution pipeline.
 pub fn is_match_recognize_exec(plan: &dyn ExecutionPlan) -> bool {
     plan.downcast_ref::<MatchRecognizePatternExec>().is_some()
+}
+
+/// Whether `plan` is a Halo pipeline stage (`HaloChunkExec`, `HaloFinalizeExec`,
+/// or a Halo-mode `MatchRecognizePatternExec`).
+pub(crate) fn is_halo_exec(plan: &dyn ExecutionPlan) -> bool {
+    plan.is::<halo::HaloChunkExec>()
+        || plan.is::<halo::HaloFinalizeExec>()
+        || plan
+            .downcast_ref::<MatchRecognizePatternExec>()
+            .is_some_and(MatchRecognizePatternExec::is_halo)
 }
