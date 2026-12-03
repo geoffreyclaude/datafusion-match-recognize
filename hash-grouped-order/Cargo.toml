@@ -38,9 +38,14 @@ include = [
 [package.metadata.docs.rs]
 all-features = true
 
+[features]
+proto = ["dep:datafusion-proto", "dep:prost"]
+
 [dependencies]
 datafusion = { workspace = true, features = ["unicode_expressions"] }
+datafusion-proto = { workspace = true, optional = true }
 futures = { workspace = true }
+prost = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
@@ -50,6 +55,11 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 [[bench]]
 name = "hash_grouped_vs_sort"
 harness = false
+
+[[test]]
+name = "proto_roundtrip"
+path = "tests/proto_roundtrip.rs"
+required-features = ["proto"]
 
 [lints]
 workspace = true
