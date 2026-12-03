@@ -42,6 +42,7 @@ match-recognize-test-utils = { path = "match-recognize-test-utils", version = "0
 
 # DataFusion
 datafusion = { version = "56.0.0", default-features = false }
+datafusion-proto = { version = "56.0.0", default-features = false }
 datafusion-sqllogictest = "56.0.0"
 datafusion-substrait = { version = "56.0.0", default-features = false }
 

@@ -64,6 +64,21 @@ pub trait PartitionMaskExtractor: Debug + Send + Sync {
     fn max_partition_rows(&self) -> Option<usize> {
         None
     }
+
+    /// Serialize this extractor as a named extension payload for protobuf
+    /// transport.
+    ///
+    /// Built-in extractors in this crate implement this automatically. External
+    /// extractors should implement
+    /// [`crate::proto::ExtensionPartitionMaskExtractorFromProto`] and return
+    /// `Ok(Some(crate::proto::extension_partition_mask_extractor::<Self>(payload)))`.
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::EncodedPartitionMaskExtractor>> {
+        Ok(None)
+    }
 }
 
 /// Whole-partition presence filter driven by up to 64 Boolean columns on the
@@ -181,6 +196,14 @@ impl PartitionMaskExtractor for BooleanColumnsMaskFilter {
     fn referenced_columns(&self) -> Vec<usize> {
         self.column_bits.iter().map(|&(col, _)| col).collect()
     }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::EncodedPartitionMaskExtractor>> {
+        Ok(Some(crate::proto::encode_boolean_columns_filter(self)?))
+    }
 }
 
 /// Whole-partition presence filter reading a pre-packed `UInt64Array` bitmask
@@ -202,6 +225,11 @@ impl PackedMaskColumnFilter {
             mask_column_index,
             required_mask,
         })
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn mask_column_index(&self) -> usize {
+        self.mask_column_index
     }
 }
 
@@ -272,6 +300,14 @@ impl PartitionMaskExtractor for PackedMaskColumnFilter {
     fn referenced_columns(&self) -> Vec<usize> {
         vec![self.mask_column_index]
     }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::EncodedPartitionMaskExtractor>> {
+        Ok(Some(crate::proto::encode_packed_mask_filter(self)?))
+    }
 }
 
 /// Whole-partition filter combining optional row-presence bitmask requirements
@@ -301,6 +337,21 @@ impl BoundedPartitionFilter {
             min_rows,
             max_rows,
         }))
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn inner(&self) -> Option<&std::sync::Arc<dyn PartitionMaskExtractor>> {
+        self.inner.as_ref()
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn own_min_rows(&self) -> usize {
+        self.min_rows
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn own_max_rows(&self) -> Option<usize> {
+        self.max_rows
     }
 }
 
@@ -357,5 +408,13 @@ impl PartitionMaskExtractor for BoundedPartitionFilter {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         }
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::EncodedPartitionMaskExtractor>> {
+        Ok(Some(crate::proto::encode_bounded_filter(self, ctx)?))
     }
 }

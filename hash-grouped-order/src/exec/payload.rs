@@ -40,10 +40,10 @@ use crate::{
 };
 
 #[derive(Debug)]
-pub(super) struct PayloadProjection {
-    pub(super) projector: Arc<Projector>,
-    output_keys: Vec<Arc<dyn PhysicalExpr>>,
-    output_order: Vec<PhysicalSortExpr>,
+pub(crate) struct PayloadProjection {
+    pub(crate) projector: Arc<Projector>,
+    pub(crate) output_keys: Vec<Arc<dyn PhysicalExpr>>,
+    pub(crate) output_order: Vec<PhysicalSortExpr>,
 }
 
 impl HashGroupedOrderExec {
@@ -156,28 +156,20 @@ impl HashGroupedOrderExec {
         {
             config.input_order_hint = crate::InputOrderHint::Unsorted;
         }
-        let mut group = Self::from_bound_keys(
+        let payload = PayloadProjection {
+            projector,
+            output_keys: self.partition_by.clone(),
+            output_order: self.order_by.clone(),
+        };
+        let group = Self::from_bound_keys_with_payload(
             input,
             keys,
             self.partition_sort_options.clone(),
             order,
             config,
             filter,
+            Some(payload),
         )?;
-        let payload = PayloadProjection {
-            projector,
-            output_keys: self.partition_by.clone(),
-            output_order: self.order_by.clone(),
-        };
-        group.cache = Arc::new(Self::compute_properties(
-            &group.input,
-            &group.partition_by,
-            &group.partition_sort_options,
-            &group.order_by,
-            &group.config,
-            Some(&payload),
-        )?);
-        group.payload = Some(Arc::new(payload));
         Ok(Some(group))
     }
 }
@@ -204,10 +196,10 @@ fn scalar_value_type_is_safe(dt: &DataType) -> bool {
 }
 
 #[derive(Debug)]
-struct RestoreFilter {
-    inner: Arc<dyn PartitionMaskExtractor>,
-    projector: Arc<Projector>,
-    indices: Vec<usize>,
+pub(crate) struct RestoreFilter {
+    pub(crate) inner: Arc<dyn PartitionMaskExtractor>,
+    pub(crate) projector: Arc<Projector>,
+    pub(crate) indices: Vec<usize>,
 }
 
 impl PartitionMaskExtractor for RestoreFilter {
@@ -237,6 +229,14 @@ impl PartitionMaskExtractor for RestoreFilter {
             group_ids,
             masks,
         )
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<crate::proto::EncodedPartitionMaskExtractor>> {
+        Ok(Some(crate::proto::encode_restore_filter(self, ctx)?))
     }
 }
 

@@ -48,7 +48,11 @@ use crate::stream::{HashGroupedOrderStream, SendableGroupedBatchStream};
 
 mod float_key;
 mod payload;
-use payload::PayloadProjection;
+#[cfg(feature = "proto")]
+pub(crate) use float_key::CanonicalFloatKey;
+pub(crate) use payload::PayloadProjection;
+#[cfg(feature = "proto")]
+pub(crate) use payload::RestoreFilter;
 
 /// DataFusion physical operator that groups rows by `partition_by` via hashing
 /// and orders each surviving logical partition independently by `order_by` in
@@ -66,6 +70,14 @@ use payload::PayloadProjection;
 /// and default partition key sort options automatically align with an incoming
 /// `Partitioning::Range`'s ordering when [`GroupEmitOrder::PartitionKeyOrder`]
 /// is used.
+///
+/// # Protobuf Registration
+///
+/// With the `proto` feature enabled, register decoders via
+/// `crate::proto::register_proto` or `crate::proto::register_session_proto`
+/// rather than calling `ExtensionPlanFromProto::register_proto` on
+/// [`HashGroupedOrderExec`] alone, so the internal canonical float grouping key
+/// expression decoder is registered alongside the operator.
 #[derive(Debug, Clone)]
 pub struct HashGroupedOrderExec {
     input: Arc<dyn ExecutionPlan>,
@@ -160,11 +172,38 @@ impl HashGroupedOrderExec {
         config: HashGroupedOrderConfig,
         filter: Option<Arc<dyn PartitionMaskExtractor>>,
     ) -> Result<Self> {
+        Self::from_bound_keys_with_payload(
+            input,
+            partition_by,
+            partition_sort_options,
+            order_by,
+            config,
+            filter,
+            None,
+        )
+    }
+
+    pub(crate) fn from_bound_keys_with_payload(
+        input: Arc<dyn ExecutionPlan>,
+        partition_by: Vec<Arc<dyn PhysicalExpr>>,
+        partition_sort_options: Vec<SortOptions>,
+        order_by: Vec<PhysicalSortExpr>,
+        config: HashGroupedOrderConfig,
+        filter: Option<Arc<dyn PartitionMaskExtractor>>,
+        payload: Option<PayloadProjection>,
+    ) -> Result<Self> {
         Self::require_bounded(&input)?;
         if partition_by.is_empty() {
             return plan_err!(
                 "HashGroupedOrderExec requires at least one PARTITION BY expression"
             );
+        }
+        let input_schema = input.schema();
+        for expr in &partition_by {
+            expr.data_type(input_schema.as_ref())?;
+        }
+        for se in &order_by {
+            se.expr.data_type(input_schema.as_ref())?;
         }
         if partition_by.iter().any(is_volatile) {
             return plan_err!(
@@ -188,13 +227,14 @@ impl HashGroupedOrderExec {
         if let Some(f) = &filter {
             Self::check_filter_columns(&input, f.as_ref())?;
         }
+        let payload = payload.map(Arc::new);
         let cache = Arc::new(Self::compute_properties(
             &input,
             &partition_by,
             &partition_sort_options,
             &order_by,
             &config,
-            None,
+            payload.as_deref(),
         )?);
         Ok(Self {
             input,
@@ -203,7 +243,7 @@ impl HashGroupedOrderExec {
             order_by,
             config,
             filter,
-            payload: None,
+            payload,
             metrics_set: ExecutionPlanMetricsSet::new(),
             cache,
         })
@@ -268,6 +308,11 @@ impl HashGroupedOrderExec {
     /// Optional whole-partition presence filter.
     pub fn partition_filter(&self) -> Option<&Arc<dyn PartitionMaskExtractor>> {
         self.filter.as_ref()
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn payload(&self) -> Option<&PayloadProjection> {
+        self.payload.as_deref()
     }
 
     /// Execute one physical partition and yield [`crate::GroupedBatch`] items
@@ -631,6 +676,29 @@ impl ExecutionPlan for HashGroupedOrderExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics_set.clone_inner())
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto::protobuf::PhysicalPlanNode>> {
+        // Destructure exhaustively so adding a field to HashGroupedOrderExec
+        // requires either serializing it or explicitly marking it derived.
+        let Self {
+            input: _,
+            partition_by: _,
+            partition_sort_options: _,
+            order_by: _,
+            config: _,
+            filter: _,
+            payload: _,
+            // Runtime metrics are fresh per execution instance.
+            metrics_set: _,
+            // Derived plan properties are recomputed on decode.
+            cache: _,
+        } = self;
+        crate::proto::encode_hash_grouped_order_exec(self, ctx).map(Some)
     }
 }
 
