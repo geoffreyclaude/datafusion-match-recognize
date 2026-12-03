@@ -44,6 +44,8 @@ use crate::execution::deferred::DeferredHistoryProjection;
 use crate::execution::identity::MatchProgramId;
 use crate::execution::physical::virtual_input::VirtualInputMapping;
 use build::ProgramBuilder;
+#[cfg(feature = "proto")]
+use contracts::SymbolProgramTable;
 use contracts::{
     AggregateProgram, ExecutableMatchProgramInput, ResolvedStaticExtraction,
 };
@@ -70,6 +72,8 @@ pub(crate) struct ExecutableMatchProgram {
     pub(super) deferred_evaluator_factory: Option<Arc<DeferredEvaluatorFactory>>,
     pub(super) base_variant: Arc<ExecutablePatternVariant>,
     pub(super) prepared: Arc<PreparedMatcherProgram>,
+    #[cfg(feature = "proto")]
+    symbol_programs: Arc<SymbolProgramTable>,
 }
 
 impl std::fmt::Debug for ExecutableMatchProgram {
@@ -174,6 +178,8 @@ impl ExecutableMatchProgram {
             deferred_evaluator_factory,
         } = input;
         let aggregate_programs: Arc<[AggregateProgram]> = aggregate_programs.into();
+        #[cfg(feature = "proto")]
+        let symbol_programs = Arc::new(symbols.symbol_programs.clone());
 
         let prepared = ProgramBuilder::build(
             input_schema.as_ref(),
@@ -230,6 +236,8 @@ impl ExecutableMatchProgram {
             deferred_evaluator_factory,
             base_variant,
             prepared: Arc::new(prepared),
+            #[cfg(feature = "proto")]
+            symbol_programs,
         })
     }
 
@@ -341,6 +349,23 @@ impl ExecutableMatchProgram {
 
     pub(crate) fn has_deferred_evaluator_factory(&self) -> bool {
         self.deferred_evaluator_factory.is_some()
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn deferred_evaluator_factory(
+        &self,
+    ) -> Option<&Arc<DeferredEvaluatorFactory>> {
+        self.deferred_evaluator_factory.as_ref()
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn symbol_programs(&self) -> &SymbolProgramTable {
+        self.symbol_programs.as_ref()
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn prepared(&self) -> &PreparedMatcherProgram {
+        self.prepared.as_ref()
     }
 
     /// Return every physical-expression root evaluated by the matcher runtime.

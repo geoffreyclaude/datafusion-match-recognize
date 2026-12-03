@@ -101,10 +101,15 @@ async fn main() -> Result<()> {
 | Feature | Default | Effect |
 | --- | --- | --- |
 | `sql` | Yes | Enables the SQL adapter and relation planner for `MATCH_RECOGNIZE` |
+| `proto` | No | Enables protobuf physical-plan serialization, `ProtoDecoderRegistry` helpers, and `datafusion-hash-grouped-order/proto` (no `protoc` required) |
 | `substrait` | No | Exposes [`substrait`][substrait-docs] plan import and export helpers |
 
 Use `default-features = false` to build plans programmatically via
-[`planning`][planning-docs] without SQL parser dependencies. Enabling
+[`planning`][planning-docs] without SQL parser dependencies. Enabling `proto`
+adds trusted-encoder internal coordinator-to-worker physical-plan codecs for
+distributed execution via DataFusion's `ProtoDecoderRegistry`
+(`proto::register_session_proto` and `advanced::register_worker_state`) without
+`protoc`, SQL parser dependencies, or any distributed-runtime crate dependency. Enabling
 `substrait` pulls in `datafusion/sql` transitively, requires `protoc` on
 `PATH`, and uses a crate-specific Substrait extension rather than a standard
 portable relation (see the [Substrait reference][substrait-reference]).

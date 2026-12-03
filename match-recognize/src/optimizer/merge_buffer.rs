@@ -177,7 +177,7 @@ fn split_aggregate_capacity(
 /// Keep the runtime guard with the physical plan, including when it is executed
 /// using a different task context from the session that optimized it.
 #[derive(Debug)]
-struct MatchRecognizeBufferExec {
+pub(crate) struct MatchRecognizeBufferExec {
     input: Arc<dyn ExecutionPlan>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -185,7 +185,7 @@ struct MatchRecognizeBufferExec {
 }
 
 impl MatchRecognizeBufferExec {
-    fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+    pub(crate) fn new(input: Arc<dyn ExecutionPlan>) -> Self {
         // The buffered branch may produce ahead of demand. Keep the child's
         // scheduling guarantee because the bypass still runs its stream.
         let properties = Arc::new(
@@ -350,6 +350,14 @@ impl ExecutionPlan for MatchRecognizeBufferExec {
         _args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>> {
         Ok(Arc::clone(&input_stats[0]))
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto::protobuf::PhysicalPlanNode>> {
+        crate::proto::buffer::encode_buffer_exec(self, ctx).map(Some)
     }
 }
 

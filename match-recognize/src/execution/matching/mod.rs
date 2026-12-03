@@ -51,6 +51,8 @@ pub(crate) use collection::SkipDirect;
 pub(crate) use collection_batch::PreparingPhysicalBoolColumns;
 pub use matcher::PatternMatcher;
 pub(crate) use matcher::{AggregateHotTables, MatcherConfiguration};
+#[cfg(feature = "proto")]
+pub(crate) use output_plan::SelectedValue;
 pub(crate) use output_plan::{
     ExecutableDirectCountSummary, ExecutableEdge, ExecutableOutputFinalizer,
     ExecutableOutputPlan, ExecutableReduction, ExecutableRowStreamPlan,

@@ -16,7 +16,46 @@
 //! Compact typed arena; literals use DataFusion's scalar representation.
 
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
+#[cfg(feature = "proto")]
+mod serde_time_unit {
+    use datafusion::arrow::datatypes::TimeUnit;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    enum WireTimeUnit {
+        Second,
+        Millisecond,
+        Microsecond,
+        Nanosecond,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        unit: &TimeUnit,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match unit {
+            TimeUnit::Second => WireTimeUnit::Second,
+            TimeUnit::Millisecond => WireTimeUnit::Millisecond,
+            TimeUnit::Microsecond => WireTimeUnit::Microsecond,
+            TimeUnit::Nanosecond => WireTimeUnit::Nanosecond,
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<TimeUnit, D::Error> {
+        Ok(match WireTimeUnit::deserialize(deserializer)? {
+            WireTimeUnit::Second => TimeUnit::Second,
+            WireTimeUnit::Millisecond => TimeUnit::Millisecond,
+            WireTimeUnit::Microsecond => TimeUnit::Microsecond,
+            WireTimeUnit::Nanosecond => TimeUnit::Nanosecond,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 /// Exact source domains; timestamp zones compare stored instants within a unit.
 /// Decimal256 and fixed binary descriptors also serve aggregate storage planning.
 pub enum VmScalarType {
@@ -37,10 +76,11 @@ pub enum VmScalarType {
     FixedSizeBinary(u8),
     Date32,
     Date64,
-    Time32(TimeUnit),
-    Time64(TimeUnit),
-    Duration(TimeUnit),
+    Time32(#[cfg_attr(feature = "proto", serde(with = "serde_time_unit"))] TimeUnit),
+    Time64(#[cfg_attr(feature = "proto", serde(with = "serde_time_unit"))] TimeUnit),
+    Duration(#[cfg_attr(feature = "proto", serde(with = "serde_time_unit"))] TimeUnit),
     Timestamp {
+        #[cfg_attr(feature = "proto", serde(with = "serde_time_unit"))]
         unit: TimeUnit,
         timezone_aware: bool,
     },
@@ -110,6 +150,11 @@ impl VmScalarType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct VmType {
     pub scalar: VmScalarType,
     pub nullable: bool,
@@ -134,12 +179,27 @@ impl VmType {
 /// Immutable plan literals reuse DataFusion's type, equality and hashing rules.
 pub type VmLiteral = datafusion::common::ScalarValue;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum VmSourceRef {
-    Literal(VmLiteral),
-    ManagedSlot { slot_idx: u16, ty: VmType },
-    RowValue { column_ref: u16, ty: VmType },
-    StaticScalar { scalar_idx: u16, ty: VmType },
-    StaticPredicate { bool_idx: u16 },
+    Literal(
+        #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto"))]
+        VmLiteral,
+    ),
+    ManagedSlot {
+        slot_idx: u16,
+        ty: VmType,
+    },
+    RowValue {
+        column_ref: u16,
+        ty: VmType,
+    },
+    StaticScalar {
+        scalar_idx: u16,
+        ty: VmType,
+    },
+    StaticPredicate {
+        bool_idx: u16,
+    },
     MatchNumber,
     MatchSequenceNumber,
 }
@@ -163,6 +223,7 @@ impl VmSourceRef {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum VmUnaryOp {
     Not,
     IsTrue,
@@ -171,6 +232,7 @@ pub enum VmUnaryOp {
     Abs,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum VmBinaryOp {
     And,
     Or,
@@ -191,6 +253,7 @@ pub enum VmBinaryOp {
     ILike,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum PredicateNode {
     Source(VmSourceRef),
     Unary {
@@ -222,6 +285,11 @@ pub enum PredicateNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct DirectPredicatePlan {
     pub(super) nodes: Vec<PredicateNode>,
     pub(super) root: u16,

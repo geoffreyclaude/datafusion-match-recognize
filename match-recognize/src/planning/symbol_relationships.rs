@@ -31,6 +31,11 @@ use std::sync::Arc;
 
 /// Relationships the planner found between all pairs of pattern variables.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct SymbolRelationships {
     /// Pairs of symbols whose predicates cannot both be true.
     pub disjoint: Vec<(String, String)>,

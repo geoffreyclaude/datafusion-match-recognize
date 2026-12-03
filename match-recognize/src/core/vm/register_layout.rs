@@ -41,6 +41,11 @@ const F32_TOTAL_ORDER_MIN_BITS: u64 = 0xffff_ffff;
 /// Navigation sources have no register allocation. The default record has no
 /// VM-owned state or source and leaves the aggregate to its accumulator.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct AggregateLayout {
     /// Allocated register state, absent for navigation and accumulator sources.
     pub slot: Option<SlotInfo>,
@@ -383,8 +388,8 @@ impl RegisterLayoutBuilder {
     ///
     /// [`Self::try_build`] rejects a tier whose capacity is too small for the
     /// navigation layout. The override is independent of builder call order.
-    #[cfg(test)]
-    pub fn vm_tier(mut self, vm_tier: VmTier) -> Self {
+    #[cfg(any(test, feature = "proto"))]
+    pub(crate) fn vm_tier(mut self, vm_tier: VmTier) -> Self {
         self.explicit_vm_tier = Some(vm_tier);
         self
     }

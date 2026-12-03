@@ -28,7 +28,9 @@ use datafusion::logical_expr::{
 };
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::ScalarFunctionExpr;
-use datafusion::physical_expr::aggregate::{LoweredAggregate, LoweredAggregateBuilder};
+use datafusion::physical_expr::aggregate::{
+    AggregateFunctionExpr, LoweredAggregate, LoweredAggregateBuilder,
+};
 use datafusion::physical_planner::PhysicalPlanner;
 
 use crate::core::{MatchMetadataColumn, NavigationOffset, SymbolId};
@@ -210,13 +212,13 @@ pub(crate) struct DeferredPredicateProgram {
 }
 
 /// Only the operations and direct history values demanded by one symbol.
-pub(super) struct DeferredSymbolPredicateProgram {
-    pub(super) operation_indices: Vec<usize>,
-    pub(super) extra_ordinals: Vec<usize>,
-    pub(super) predicate_schema: SchemaRef,
-    pub(super) max_lookahead_rows: NavigationOffset,
-    pub(super) save_history_inputs: bool,
-    pub(super) predicate: Option<Arc<dyn PhysicalExpr>>,
+pub(crate) struct DeferredSymbolPredicateProgram {
+    pub(crate) operation_indices: Vec<usize>,
+    pub(crate) extra_ordinals: Vec<usize>,
+    pub(crate) predicate_schema: SchemaRef,
+    pub(crate) max_lookahead_rows: NavigationOffset,
+    pub(crate) save_history_inputs: bool,
+    pub(crate) predicate: Option<Arc<dyn PhysicalExpr>>,
 }
 
 /// Factory created after deferred expressions and input columns are checked.
@@ -258,6 +260,41 @@ impl DeferredEvaluatorFactory {
 
     pub(crate) fn input_ordinals(&self) -> &[usize] {
         &self.program.history.input_ordinals
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn history(&self) -> &DeferredSchemaColumnPlan {
+        &self.program.history
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn operations(
+        &self,
+    ) -> impl Iterator<Item = &DeferredAggregateOperation> + '_ {
+        self.program.operations.iter().map(|op| &op.planned)
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn predicates(&self) -> &[Option<DeferredSymbolPredicateProgram>] {
+        &self.program.predicates
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn from_proto_parts(
+        history: DeferredSchemaColumnPlan,
+        operations: Vec<DeferredAggregateOperation>,
+        predicates: Vec<Option<DeferredSymbolPredicateProgram>>,
+        symbol_names: &[Option<String>],
+    ) -> Result<Self> {
+        history.validate(true)?;
+        Ok(Self {
+            program: BoundHistoryProgram::bind(
+                operations,
+                predicates,
+                history,
+                symbol_names,
+            )?,
+        })
     }
 
     pub(crate) fn candidate_history(
@@ -541,26 +578,7 @@ fn plan_operation(
     )
     .with_name(operation.result_field().name())
     .build()?;
-    let sensitivity = lowered.aggregate.order_sensitivity();
-    if sensitivity.hard_requires() {
-        return plan_err!(
-            "MATCH_RECOGNIZE Deferred aggregate '{}' cannot apply ORDER BY because its accumulator requires presorted input",
-            lowered.aggregate.fun().name()
-        );
-    }
-    if sensitivity.is_beneficial() {
-        // The path deltas arrive chronologically. Let the accumulator apply
-        // the SQL ordering using the separately evaluated sort keys.
-        lowered.aggregate = Arc::clone(&lowered.aggregate)
-            .with_beneficial_ordering(false)?
-            .map(Arc::new)
-            .ok_or_else(|| {
-                datafusion::common::plan_datafusion_err!(
-                    "MATCH_RECOGNIZE Deferred aggregate '{}' cannot accept unordered input for ORDER BY",
-                    lowered.aggregate.fun().name()
-                )
-            })?;
-    }
+    lowered.aggregate = normalize_deferred_aggregate_ordering(lowered.aggregate)?;
     let result_field = lowered.aggregate.field();
     let expected = operation.result_field();
     // Physical inputs may conservatively widen nullability or carry Arrow
@@ -679,6 +697,35 @@ fn plan_predicates(
             });
     }
     Ok(predicates)
+}
+
+/// Normalize an aggregate's ordering requirement for deferred evaluation.
+///
+/// Path deltas arrive chronologically, so reject accumulators that strictly
+/// require presorted input and tell beneficial-ordering accumulators to sort
+/// internally using the separately evaluated sort keys.
+pub(crate) fn normalize_deferred_aggregate_ordering(
+    aggregate: Arc<AggregateFunctionExpr>,
+) -> Result<Arc<AggregateFunctionExpr>> {
+    let sensitivity = aggregate.order_sensitivity();
+    if sensitivity.hard_requires() {
+        return plan_err!(
+            "MATCH_RECOGNIZE Deferred aggregate '{}' cannot apply ORDER BY because its accumulator requires presorted input",
+            aggregate.fun().name()
+        );
+    }
+    if sensitivity.is_beneficial() {
+        return Arc::clone(&aggregate)
+            .with_beneficial_ordering(false)?
+            .map(Arc::new)
+            .ok_or_else(|| {
+                datafusion::common::plan_datafusion_err!(
+                    "MATCH_RECOGNIZE Deferred aggregate '{}' cannot accept unordered input for ORDER BY",
+                    aggregate.fun().name()
+                )
+            });
+    }
+    Ok(aggregate)
 }
 
 impl DeferredEvaluatorFactory {

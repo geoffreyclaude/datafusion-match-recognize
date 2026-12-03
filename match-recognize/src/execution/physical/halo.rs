@@ -108,7 +108,7 @@ fn ascending(expr: Arc<dyn PhysicalExpr>) -> PhysicalSortExpr {
 /// must restrict candidate starts to the core; halo rows only complete bounded
 /// matches that start there.
 #[derive(Debug)]
-pub(super) struct HaloChunkExec {
+pub(crate) struct HaloChunkExec {
     input: Arc<dyn ExecutionPlan>,
     required_input_ordering: Option<LexOrdering>,
     row_ordering: Option<LexOrdering>,
@@ -121,7 +121,7 @@ pub(super) struct HaloChunkExec {
 }
 
 impl HaloChunkExec {
-    pub(super) fn try_new(
+    pub(crate) fn try_new(
         input: Arc<dyn ExecutionPlan>,
         required_input_ordering: Option<LexOrdering>,
         row_ordering: Option<LexOrdering>,
@@ -139,6 +139,18 @@ impl HaloChunkExec {
                 "MATCH_RECOGNIZE halo partition extent exceeds usize".to_string(),
             )
         })?;
+
+        let input_schema = input.schema();
+        for expr in &partition_by {
+            expr.data_type(input_schema.as_ref())?;
+        }
+        for sort_expr in required_input_ordering
+            .iter()
+            .flat_map(|ordering| ordering.iter())
+            .chain(row_ordering.iter().flat_map(|ordering| ordering.iter()))
+        {
+            sort_expr.expr.data_type(input_schema.as_ref())?;
+        }
 
         let keyed = !partition_by.is_empty();
         let schema = private_schema(&input.schema(), keyed);
@@ -198,6 +210,31 @@ impl HaloChunkExec {
             self.schema.metadata().clone(),
         ))
     }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn required_input_ordering_ref(&self) -> Option<&LexOrdering> {
+        self.required_input_ordering.as_ref()
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn row_ordering(&self) -> Option<&LexOrdering> {
+        self.row_ordering.as_ref()
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn partition_by(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.partition_by
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) const fn core_rows(&self) -> usize {
+        self.core_rows
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) const fn max_match_rows(&self) -> usize {
+        self.halo_rows + 1
+    }
 }
 
 impl DisplayAs for HaloChunkExec {
@@ -236,7 +273,14 @@ impl ExecutionPlan for HaloChunkExec {
             .required_input_ordering
             .iter()
             .flat_map(|ordering| ordering.iter().map(|sort_expr| &sort_expr.expr));
-        datafusion::physical_plan::apply_expression_roots(partition_by.chain(ordering), f)
+        let row_ordering = self
+            .row_ordering
+            .iter()
+            .flat_map(|ordering| ordering.iter().map(|sort_expr| &sort_expr.expr));
+        datafusion::physical_plan::apply_expression_roots(
+            partition_by.chain(ordering).chain(row_ordering),
+            f,
+        )
     }
 
     fn replace_children(
@@ -401,6 +445,14 @@ impl ExecutionPlan for HaloChunkExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto::protobuf::PhysicalPlanNode>> {
+        crate::proto::halo::encode_halo_chunk_exec(self, ctx).map(Some)
     }
 }
 
@@ -829,7 +881,7 @@ impl RecordBatchStream for HaloChunkStream {
 /// Removes private Halo keys after ordered merge and, when `MATCH_NUMBER` is
 /// present, offsets chunk-local numbers within each logical partition.
 #[derive(Debug)]
-pub(super) struct HaloFinalizeExec {
+pub(crate) struct HaloFinalizeExec {
     input: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
     group_column: Option<usize>,
@@ -841,42 +893,58 @@ pub(super) struct HaloFinalizeExec {
 }
 
 impl HaloFinalizeExec {
-    pub(super) fn try_new(
+    pub(crate) fn try_new(
         input: Arc<dyn ExecutionPlan>,
         schema: SchemaRef,
         group_column: Option<usize>,
         chunk_column: usize,
         match_number_column: Option<usize>,
     ) -> Result<Self> {
+        let input_schema = input.schema();
         let private_columns = 1 + usize::from(group_column.is_some());
-        if input.schema().fields().len() != schema.fields().len() + private_columns
-            || group_column.is_some_and(|index| index >= input.schema().fields().len())
-            || chunk_column >= input.schema().fields().len()
+        if input_schema.fields().len() != schema.fields().len() + private_columns
+            || group_column.is_some_and(|index| index >= input_schema.fields().len())
+            || chunk_column >= input_schema.fields().len()
             || group_column == Some(chunk_column)
-            || match_number_column
-                .is_some_and(|index| index >= input.schema().fields().len())
+            || match_number_column.is_some_and(|index| {
+                index >= input_schema.fields().len()
+                    || index == chunk_column
+                    || Some(index) == group_column
+            })
         {
             return internal_err!(
                 "MATCH_RECOGNIZE halo finalizer schema is inconsistent"
             );
         }
+        let mut ordering = Vec::with_capacity(private_columns);
+        let mut drop_columns = Vec::with_capacity(private_columns);
+        if let Some(group_column) = group_column {
+            ordering.push(ascending(Arc::new(Column::new(
+                HALO_GROUP_ID,
+                group_column,
+            ))));
+            drop_columns.push(group_column);
+        }
+        ordering.push(ascending(Arc::new(Column::new(
+            HALO_CHUNK_ID,
+            chunk_column,
+        ))));
+        drop_columns.push(chunk_column);
+        drop_columns.sort_unstable();
+        validate_finalize_column_types(
+            input_schema.as_ref(),
+            schema.as_ref(),
+            group_column,
+            chunk_column,
+            match_number_column,
+            &drop_columns,
+        )?;
         let cache = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
             Partitioning::UnknownPartitioning(1),
             input.pipeline_behavior(),
             input.boundedness(),
         ));
-        let mut ordering = Vec::with_capacity(private_columns);
-        if let Some(group_column) = group_column {
-            ordering.push(ascending(Arc::new(Column::new(
-                HALO_GROUP_ID,
-                group_column,
-            ))));
-        }
-        ordering.push(ascending(Arc::new(Column::new(
-            HALO_CHUNK_ID,
-            chunk_column,
-        ))));
         let input_ordering = LexOrdering::new(ordering)
             .expect("halo finalizer key makes the ordering nonempty");
         Ok(Self {
@@ -889,6 +957,21 @@ impl HaloFinalizeExec {
             metrics: ExecutionPlanMetricsSet::new(),
             cache,
         })
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) const fn group_column(&self) -> Option<usize> {
+        self.group_column
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) const fn chunk_column(&self) -> usize {
+        self.chunk_column
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) const fn match_number_column(&self) -> Option<usize> {
+        self.match_number_column
     }
 }
 
@@ -1054,6 +1137,14 @@ impl ExecutionPlan for HaloFinalizeExec {
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
     }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto::protobuf::PhysicalPlanNode>> {
+        crate::proto::halo::encode_halo_finalize_exec(self, ctx).map(Some)
+    }
 }
 
 struct HaloFinalizeStream {
@@ -1196,6 +1287,46 @@ impl HaloFinalizeStream {
             &RecordBatchOptions::new().with_row_count(Some(num_rows)),
         )?)
     }
+}
+
+fn validate_finalize_column_types(
+    input_schema: &Schema,
+    output_schema: &Schema,
+    group_column: Option<usize>,
+    chunk_column: usize,
+    match_number_column: Option<usize>,
+    drop_columns: &[usize],
+) -> Result<()> {
+    if group_column
+        .is_some_and(|idx| input_schema.field(idx).data_type() != &DataType::UInt64)
+        || input_schema.field(chunk_column).data_type() != &DataType::UInt64
+        || match_number_column
+            .is_some_and(|idx| input_schema.field(idx).data_type() != &DataType::Int64)
+    {
+        return internal_err!(
+            "MATCH_RECOGNIZE halo finalizer metadata column types are inconsistent"
+        );
+    }
+    let mut out_idx = 0;
+    for (in_idx, in_field) in input_schema.fields().iter().enumerate() {
+        if drop_columns.binary_search(&in_idx).is_ok() {
+            continue;
+        }
+        let Some(out_field) = output_schema.fields().get(out_idx) else {
+            return internal_err!(
+                "MATCH_RECOGNIZE halo finalizer schema is inconsistent"
+            );
+        };
+        if in_field.data_type() != out_field.data_type() {
+            return internal_err!(
+                "MATCH_RECOGNIZE halo finalizer output column {out_idx} type {} does not match input column {in_idx} type {}",
+                out_field.data_type(),
+                in_field.data_type()
+            );
+        }
+        out_idx += 1;
+    }
+    Ok(())
 }
 
 impl Stream for HaloFinalizeStream {

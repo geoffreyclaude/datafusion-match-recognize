@@ -36,6 +36,8 @@ mod merge_buffer;
 mod projection_pushdown;
 mod repair_requirements;
 
+#[cfg(feature = "proto")]
+pub(crate) use merge_buffer::MatchRecognizeBufferExec;
 pub(super) use projection_pushdown::MatchRecognizeProjectionPushdown;
 
 #[derive(Debug, Default)]

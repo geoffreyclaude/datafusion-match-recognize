@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use super::*;
 use crate::core::{EmptyMatchesMode, MatchMetadataColumn, RowsPerMatch};
 use crate::execution::physical::MatchRecognizePatternExec;
+use crate::execution::physical::planner::is_match_recognize_logical_node;
 use crate::functions::navigation_common::{
     LogicalAnchor, extract_bool_from_exprs, extract_default_from_exprs,
     extract_logical_offset_from_exprs, extract_offset_from_exprs,
@@ -29,6 +30,8 @@ use datafusion::common::{
     DFSchemaRef,
     tree_node::{Transformed, TreeNode},
 };
+#[cfg(feature = "proto")]
+use datafusion::logical_expr::ReversedUDWF;
 use datafusion::logical_expr::{
     Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore, Window,
     physical_planning_context::PhysicalPlanningContext,
@@ -39,6 +42,8 @@ use datafusion::physical_expr::expressions::{CastExpr, Literal};
 use datafusion::physical_expr::window::{PlainAggregateWindowExpr, StandardWindowExpr};
 use datafusion::physical_plan::execution_plan::InputOrderMode;
 use datafusion::physical_plan::windows::WindowUDFExpr;
+#[cfg(feature = "proto")]
+use datafusion::physical_plan::windows::{get_best_fitting_window, get_window_mode};
 use datafusion::physical_plan::{
     filter::FilterExec,
     projection::ProjectionExec,
@@ -49,6 +54,10 @@ use datafusion::physical_planner::{PhysicalPlanner, create_window_expr};
 type WindowPlanParts<'a> = (&'a [Arc<dyn WindowExpr>], &'a Arc<dyn ExecutionPlan>);
 
 fn windows(plan: &dyn ExecutionPlan) -> Option<WindowPlanParts<'_>> {
+    #[cfg(feature = "proto")]
+    if let Some(f) = plan.downcast_ref::<FilteredWindowAggExec>() {
+        return windows(f.inner().as_ref());
+    }
     if let Some(w) = plan.downcast_ref::<BoundedWindowAggExec>() {
         Some((w.window_expr(), w.input()))
     } else {
@@ -61,6 +70,13 @@ fn transparent(plan: &dyn ExecutionPlan) -> bool {
     plan.is::<ProjectionExec>()
         || plan.is::<FilterExec>()
         || plan.is::<StreamingMatchWindowExec>()
+}
+
+fn strip_aliases(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(a) = expr {
+        expr = a.expr.as_ref();
+    }
+    expr
 }
 
 /// Returns true when any operator between `plan` and the underlying
@@ -85,7 +101,7 @@ fn has_repartitionable_between(plan: &dyn ExecutionPlan) -> bool {
 /// Follow only order-preserving paths. Existing general windows form a boundary:
 /// their own ordering must stay in place, and their partitions must contain a
 /// complete match. Their appended values cannot masquerade as matcher metadata.
-fn matcher(plan: &dyn ExecutionPlan) -> Option<&MatchRecognizePatternExec> {
+pub(super) fn matcher(plan: &dyn ExecutionPlan) -> Option<&MatchRecognizePatternExec> {
     if let Some(m) = plan.downcast_ref::<MatchRecognizePatternExec>() {
         return Some(m);
     }
@@ -298,13 +314,28 @@ fn window_uses_match_number(window: &Window) -> bool {
     })
 }
 
+fn subtree_contains_match_recognize(plan: &LogicalPlan) -> Result<bool> {
+    plan.exists(|node| {
+        Ok(matches!(
+            node,
+            LogicalPlan::Extension(ext)
+                if is_match_recognize_logical_node(ext.node.as_ref())
+        ))
+    })
+}
+
+fn should_wrap_window(window: &Window) -> Result<bool> {
+    Ok(window_uses_match_number(window)
+        && subtree_contains_match_recognize(&window.input)?)
+}
+
 pub(crate) fn wrap(plan: LogicalPlan) -> Result<LogicalPlan> {
     Ok(plan
         .transform_up(|plan| {
             let LogicalPlan::Window(window) = &plan else {
                 return Ok(Transformed::no(plan));
             };
-            if window_uses_match_number(window) {
+            if should_wrap_window(window)? {
                 Ok(Transformed::yes(LogicalPlan::Extension(Extension {
                     node: Arc::new(MatchWindow(window.clone())),
                 })))
@@ -316,11 +347,9 @@ pub(crate) fn wrap(plan: LogicalPlan) -> Result<LogicalPlan> {
 }
 
 pub(crate) fn wrap_cow(plan: Cow<'_, LogicalPlan>) -> Result<Cow<'_, LogicalPlan>> {
-    let has_match_window = plan.exists(|node| {
-        let LogicalPlan::Window(window) = node else {
-            return Ok(false);
-        };
-        Ok(window_uses_match_number(window))
+    let has_match_window = plan.exists(|node| match node {
+        LogicalPlan::Window(window) => should_wrap_window(window),
+        _ => Ok(false),
     })?;
     if !has_match_window {
         return Ok(plan);
@@ -342,6 +371,17 @@ pub(crate) fn plan(
         .iter()
         .map(|e| create_window_expr(e, schema, session.execution_props(), context))
         .collect::<Result<Vec<_>>>()?;
+    let compile_filter = |logical: &Expr| -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        match strip_aliases(logical) {
+            Expr::WindowFunction(w) => w
+                .params
+                .filter
+                .as_ref()
+                .map(|f| planner.create_physical_expr(f, schema, session, context))
+                .transpose(),
+            _ => Ok(None),
+        }
+    };
     let bind = || -> Result<Option<StreamingMatchWindowExec>> {
         let Some(m) = matcher(input.as_ref()) else {
             return Ok(None);
@@ -366,12 +406,7 @@ pub(crate) fn plan(
             if valid_keys(expr, input.as_ref(), m) != Some((keys.clone(), mn, seq)) {
                 return Ok(None);
             }
-            let logical = if let Expr::Alias(a) = logical {
-                a.expr.as_ref()
-            } else {
-                logical
-            };
-            let Expr::WindowFunction(w) = logical else {
+            let Expr::WindowFunction(w) = strip_aliases(logical) else {
                 return Ok(None);
             };
             if w.params.distinct
@@ -381,12 +416,7 @@ pub(crate) fn plan(
             {
                 return Ok(None);
             }
-            let filter = w
-                .params
-                .filter
-                .as_ref()
-                .map(|f| planner.create_physical_expr(f, schema, session, context))
-                .transpose()?;
+            let filter = compile_filter(logical)?;
             let Some(measure) = Measure::bind(expr, input.schema().as_ref(), filter)?
             else {
                 return Ok(None);
@@ -429,6 +459,95 @@ pub(crate) fn plan(
     }
     let can_repartition = session.config_options().execution.target_partitions > 1
         && session.config_options().optimizer.repartition_windows;
+    #[cfg(feature = "proto")]
+    let has_filter = window.0.window_expr.iter().any(|logical| {
+        matches!(strip_aliases(logical), Expr::WindowFunction(w) if w.params.filter.is_some())
+    });
+    #[cfg(feature = "proto")]
+    if has_filter {
+        let filters = window
+            .0
+            .window_expr
+            .iter()
+            .map(compile_filter)
+            .collect::<Result<Vec<_>>>()?;
+        let ignore_nulls = window
+            .0
+            .window_expr
+            .iter()
+            .map(|logical| {
+                matches!(
+                    strip_aliases(logical),
+                    Expr::WindowFunction(w)
+                        if w.params.null_treatment
+                            == Some(datafusion::logical_expr::expr::NullTreatment::IgnoreNulls)
+                )
+            })
+            .collect::<Vec<_>>();
+        // `FilteredWindowAggExec` hides the wrapped window from DataFusion's
+        // `EnforceDistribution`/`EnforceSorting` `get_best_fitting_window`
+        // pass, so select the fitting `InputOrderMode` (and any order reversal)
+        // before wrapping to keep `proto` vs non-`proto` streaming parity.
+        //
+        // Skip `get_best_fitting_window` reversal when any `StandardWindowExpr`
+        // would flip its private `WindowUDFExpr.is_reversed` flag, because
+        // DataFusion `56.0.0` exposes no way to inspect or restore that flag
+        // across protobuf serialization.
+        let partition_keys = if can_repartition {
+            exprs
+                .iter()
+                .map(|e| e.partition_by())
+                .min_by_key(|keys| keys.len())
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let would_reverse = match exprs.first() {
+            Some(first) => {
+                get_window_mode(first.partition_by(), first.order_by(), &input)?
+                    .is_some_and(|(should_reverse, _)| should_reverse)
+            }
+            None => false,
+        };
+        let has_reversing_standard = would_reverse
+            && exprs.iter().any(|e| {
+                e.as_any()
+                    .downcast_ref::<StandardWindowExpr>()
+                    .is_some_and(|s| {
+                        s.get_standard_func_expr()
+                            .as_any()
+                            .downcast_ref::<WindowUDFExpr>()
+                            .is_none_or(|udf| {
+                                !matches!(
+                                    udf.fun().reverse_expr(),
+                                    ReversedUDWF::Identical
+                                )
+                            })
+                    })
+            });
+        let best = if has_reversing_standard {
+            None
+        } else {
+            get_best_fitting_window(&exprs, &input, partition_keys, None)?
+        };
+        let inner = match best {
+            Some(best) => best,
+            None if exprs.iter().all(|e| e.uses_bounded_memory()) => {
+                Arc::new(BoundedWindowAggExec::try_new(
+                    exprs,
+                    input,
+                    InputOrderMode::Sorted,
+                    can_repartition,
+                )?)
+            }
+            None => Arc::new(WindowAggExec::try_new(exprs, input, can_repartition)?),
+        };
+        return Ok(Arc::new(FilteredWindowAggExec::new(
+            inner,
+            filters,
+            ignore_nulls,
+        )));
+    }
     if exprs.iter().all(|e| e.uses_bounded_memory()) {
         Ok(Arc::new(BoundedWindowAggExec::try_new(
             exprs,
@@ -446,7 +565,7 @@ pub(crate) fn plan(
 }
 
 impl Measure {
-    pub(super) fn bind(
+    pub(crate) fn bind(
         expr: &Arc<dyn WindowExpr>,
         schema: &Schema,
         filter: Option<Arc<dyn PhysicalExpr>>,

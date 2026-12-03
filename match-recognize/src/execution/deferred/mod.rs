@@ -20,10 +20,15 @@ mod history;
 mod runtime;
 
 pub(crate) use compiler::DeferredEvaluatorFactory;
-#[cfg(test)]
+#[cfg(any(test, feature = "proto"))]
 pub(crate) use compiler::{
-    DeferredAggregateOperation, DeferredMetadataColumnOwner, DeferredPredicateProgram,
-    DeferredSchemaColumnPlan, HistorySource,
+    DeferredAggregateOperation, DeferredMetadataColumnOwner, DeferredSchemaColumnPlan,
+};
+#[cfg(test)]
+pub(crate) use compiler::{DeferredPredicateProgram, HistorySource};
+#[cfg(feature = "proto")]
+pub(crate) use compiler::{
+    DeferredSymbolPredicateProgram, normalize_deferred_aggregate_ordering,
 };
 pub(crate) use history::DeferredHistoryProjection;
 pub(crate) use runtime::CandidateHistory;

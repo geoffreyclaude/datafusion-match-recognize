@@ -52,6 +52,10 @@
 //!   through [`planning`] or supply them through another integration.
 //! - `substrait` exposes this package's Substrait import and export helpers in
 //!   the `substrait` module.
+//! - `proto` enables protobuf physical-plan serialization and
+//!   [`ProtoDecoderRegistry`](datafusion::physical_plan::proto::ProtoDecoderRegistry)
+//!   registration in the `proto` module, together with
+//!   `datafusion-hash-grouped-order/proto` for distributed execution.
 //!
 //! The [`advanced`] module exposes unstable component-by-component registration
 //! for hosts that cannot use the normal installer. Applications that build
@@ -84,6 +88,8 @@ use datafusion::prelude::SessionContext;
 /// Session settings used by physical planning and execution.
 pub mod config;
 pub mod planning;
+#[cfg(feature = "proto")]
+pub mod proto;
 #[cfg(feature = "substrait")]
 pub mod substrait;
 
@@ -293,10 +299,13 @@ pub mod advanced {
         functions::register_all(state)
     }
 
-    /// Register functions and the optional SQL relation planner on built state.
+    /// Register functions, optional protobuf decoders, and the optional SQL
+    /// relation planner on built state.
     ///
     /// Scalar functions are registered first, followed by window functions and
     /// aggregate functions. Existing entries with the same names are replaced.
+    /// With the `proto` feature, physical-plan, expression, and partition-mask
+    /// decoders are added to the session's `ProtoDecoderRegistry`.
     /// With the `sql` feature, the relation planner is registered last and is
     /// given priority over existing relation planners. The exact function names
     /// and collision behavior are listed by [`crate::new_match_recognize_context`].
@@ -311,15 +320,52 @@ pub mod advanced {
     /// # Errors
     ///
     /// Returns an error propagated from registration of a scalar, window, or
-    /// aggregate function or, with the `sql` feature, from registration of the
-    /// SQL relation planner.
+    /// aggregate function, protobuf decoders with the `proto` feature, or, with
+    /// the `sql` feature, from registration of the SQL relation planner.
     pub fn register_state(state: &mut SessionState) -> datafusion::common::Result<()> {
         register_functions(state)?;
+
+        #[cfg(feature = "proto")]
+        proto::register_session_proto(state.config_mut())?;
 
         #[cfg(feature = "sql")]
         state.register_relation_planner(Arc::new(MatchRecognizePlanner))?;
 
         Ok(())
+    }
+
+    /// Register execution-only worker state for distributed query execution.
+    ///
+    /// Installs default [`MatchRecognizeConfig`] if absent (preserving any
+    /// pre-populated config extension), registers all `MATCH_RECOGNIZE` and
+    /// `HashGroupedOrderExec` protobuf decoders via
+    /// [`proto::register_session_proto`], and registers the extension's scalar,
+    /// window, and aggregate functions without installing the SQL relation
+    /// planner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if protobuf decoder registration or function
+    /// registration fails.
+    #[cfg(feature = "proto")]
+    pub fn register_worker_state(
+        state: &mut SessionState,
+    ) -> datafusion::common::Result<()> {
+        if state
+            .config()
+            .options()
+            .extensions
+            .get::<MatchRecognizeConfig>()
+            .is_none()
+        {
+            state
+                .config_mut()
+                .options_mut()
+                .extensions
+                .insert(MatchRecognizeConfig::default());
+        }
+        proto::register_session_proto(state.config_mut())?;
+        register_functions(state)
     }
 
     /// Append the logical optimizer rule to a context.

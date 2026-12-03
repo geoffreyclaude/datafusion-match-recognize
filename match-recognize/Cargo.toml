@@ -67,9 +67,21 @@ name = "pattern_fact_cache_address_reuse"
 path = "tests/pattern_fact_cache_address_reuse.rs"
 required-features = ["test-support"]
 
+[[test]]
+name = "proto_roundtrip"
+path = "tests/proto_roundtrip.rs"
+required-features = ["proto", "sql"]
+
 [features]
 default = ["sql"]
 sql = ["datafusion/sql"]
+proto = [
+    "datafusion-hash-grouped-order/proto",
+    "dep:datafusion-proto",
+    "dep:prost",
+    "dep:serde",
+    "dep:serde_json",
+]
 substrait = ["dep:datafusion-substrait", "dep:pbjson-types", "dep:prost"]
 # Workspace-only construction and read-only observation hooks for benchmarks and devtools.
 internal-bench = []
@@ -83,10 +95,13 @@ datafusion-hash-grouped-order = { workspace = true }
 # DataFusion core. Keep default-features = false SQL-free: do not enable `datafusion/sql` here.
 datafusion = { workspace = true, features = ["unicode_expressions"] }
 
-# Optional Substrait interchange
+# Optional Protobuf / Substrait interchange
+datafusion-proto = { workspace = true, optional = true }
 datafusion-substrait = { workspace = true, optional = true }
 pbjson-types = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = { version = "1.0", optional = true }
 
 # Async & utilities
 arrayvec = { version = "0.7", default-features = false }

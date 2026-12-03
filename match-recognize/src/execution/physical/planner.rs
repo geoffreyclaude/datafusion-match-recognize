@@ -923,6 +923,15 @@ fn keyed_halo_is_profitable(
     true
 }
 
+/// Returns `true` when `node` is a `MatchRecognize` logical node or one of its
+/// physical-planning wrappers (`PhysicalMatchOutput`).
+pub(super) fn is_match_recognize_logical_node(
+    node: &dyn datafusion::logical_expr::UserDefinedLogicalNode,
+) -> bool {
+    let any = node.as_any();
+    any.is::<MatchRecognize>() || any.is::<private_groups::PhysicalMatchOutput>()
+}
+
 #[cfg(test)]
 mod tests;
 

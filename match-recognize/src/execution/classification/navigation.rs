@@ -46,14 +46,25 @@ use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub(crate) struct Neighbor {
     pub(crate) column: usize,
     /// Negative for PREV, positive for NEXT.
     pub(crate) shift: i64,
+    #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto"))]
     pub(crate) default: Option<Arc<ScalarValue>>,
 }
 /// Private matcher input columns whose physical row offset is supplied after sorting.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub(crate) struct OffsetColumns {
     pub(crate) columns: Vec<(usize, Neighbor)>,
     pub(crate) previous: usize,
@@ -61,11 +72,29 @@ pub(crate) struct OffsetColumns {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum StaticAtom {
     Constant(bool),
-    Literal(usize, Operator, ScalarValue),
-    NeighborLiteral(Neighbor, Operator, ScalarValue),
-    Compare(usize, Operator, Neighbor),
+    Literal(
+        usize,
+        #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto::cmp_op"))]
+        Operator,
+        #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto"))]
+        ScalarValue,
+    ),
+    NeighborLiteral(
+        Neighbor,
+        #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto::cmp_op"))]
+        Operator,
+        #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto"))]
+        ScalarValue,
+    ),
+    Compare(
+        usize,
+        #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto::cmp_op"))]
+        Operator,
+        Neighbor,
+    ),
     IsNull(Neighbor, bool),
 }
 
@@ -92,6 +121,7 @@ impl StaticAtom {
 /// and `(A OR B) IS TRUE <=> (A IS TRUE) || (B IS TRUE)`, so evaluating every
 /// infallible leaf's `IS TRUE` bit and combining with bitwise `&`/`|` is exact.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum StaticFormula {
     Atom(StaticAtom),
     And(Box<StaticFormula>, Box<StaticFormula>),

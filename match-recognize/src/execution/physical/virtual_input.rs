@@ -40,12 +40,20 @@ use datafusion::physical_plan::{
 };
 use std::{collections::HashSet, sync::Arc};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub(crate) struct VirtualInputMapping {
     /// Raw input fields followed by the post-order classifier and offset results.
+    #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto"))]
     pub(crate) working_schema: SchemaRef,
     /// Also includes private slots supplied only to one-row physical predicates.
+    #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto"))]
     pub(crate) fallback_schema: SchemaRef,
+    #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto"))]
     pub(crate) fallback_literals: Vec<ScalarValue>,
 }
 

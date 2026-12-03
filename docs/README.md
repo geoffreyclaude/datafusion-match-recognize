@@ -8,7 +8,8 @@ The examples assume familiarity with SQL and DataFusion, not with the matcher.
 ## Use the extension
 
 - [Application integration](integration.md) covers dependencies, registration,
-  existing sessions, and custom planners.
+  existing sessions, custom planners, and distributed physical-plan exchange
+  (`proto`).
 - [SQL recipes](sql/recipes.md) show patterns for different kinds of data.
 - [SQL reference](sql/reference.md) lists supported features, defaults, and
   edge cases. [Porting queries](sql/porting.md) explains common translations.

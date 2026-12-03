@@ -45,6 +45,11 @@ use super::compiler::{DeferredMetadataColumnOwner, DeferredSchemaColumnPlan};
 /// History fields whose values can distinguish Deferred predicates at the same
 /// match start and input row. Input rows and sequence numbers already agree.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub(crate) struct DeferredHistoryProjection {
     pub(crate) symbols: BTreeSet<usize>,
     pub(crate) all_labels: bool,

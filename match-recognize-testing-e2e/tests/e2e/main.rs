@@ -32,6 +32,7 @@ mod support {
 
 mod aggregate_tier_confidence;
 mod deferred_differential;
+mod distributed_e2e;
 mod execution_strategy_confidence;
 mod fixed_binary_route_confidence;
 mod grouped_input_pruning;

@@ -50,6 +50,10 @@ use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput,
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+#[cfg(feature = "proto")]
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, InputDistributionRequirements, ReplaceChildrenOptions,
+};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     SendableRecordBatchStream,
@@ -85,10 +89,10 @@ enum Operation {
 }
 
 #[derive(Debug, Clone)]
-struct Measure {
+pub(crate) struct Measure {
     op: Operation,
     value: Arc<dyn PhysicalExpr>,
-    mask: Option<Arc<dyn PhysicalExpr>>,
+    pub(crate) mask: Option<Arc<dyn PhysicalExpr>>,
     output: DataType,
     default_value: Option<ScalarValue>,
 }
@@ -164,7 +168,7 @@ impl StreamingMatchWindowExec {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn new_with_flags(
+    pub(crate) fn new_with_flags(
         input: Arc<dyn ExecutionPlan>,
         exprs: Vec<Arc<dyn WindowExpr>>,
         measures: Vec<Measure>,
@@ -203,6 +207,41 @@ impl StreamingMatchWindowExec {
             metrics: ExecutionPlanMetricsSet::new(),
             cache: Arc::new(cache),
         })
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn exprs(&self) -> &[Arc<dyn WindowExpr>] {
+        &self.exprs
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn measures(&self) -> &[Measure] {
+        &self.measures
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn keys(&self) -> &[usize] {
+        &self.keys
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn mn(&self) -> usize {
+        self.mn
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn seq(&self) -> usize {
+        self.seq
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn unmatched(&self) -> bool {
+        self.unmatched
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn unordered_grouped(&self) -> bool {
+        self.unordered_grouped
     }
 }
 
@@ -498,6 +537,224 @@ impl ExecutionPlan for StreamingMatchWindowExec {
             },
         );
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto::protobuf::PhysicalPlanNode>> {
+        crate::proto::running_window::encode_streaming_window_exec(self, ctx).map(Some)
+    }
+}
+
+/// Transparent wrapper around DataFusion's `BoundedWindowAggExec` or
+/// `WindowAggExec` carrying aggregate `FILTER` predicates so protobuf
+/// serialization preserves them.
+///
+/// Temporary workaround for upstream Apache DataFusion `56.0.0` issue
+/// <https://github.com/apache/datafusion/issues/27206> (fixed on `main` in
+/// <https://github.com/apache/datafusion/pull/27207>, with a non-breaking
+/// `branch-56` backport planned): `PhysicalWindowExprNode` in
+/// `datafusion-proto-models` lacks a `filter` field and
+/// `datafusion_physical_plan::windows::proto::decode_physical_window_expr`
+/// hardcodes `filter = None`, silently dropping symbol, unmatched, and
+/// buffer-row filters on fallback window plans during distributed execution.
+///
+/// Rationale over failing closed (`NotImplemented`): because
+/// `PlainAggregateWindowExpr`'s `filter` field is private in DataFusion
+/// `56.0.0` and `WindowAggExec` / `BoundedWindowAggExec::try_to_proto` are
+/// foreign impls, even rejecting serialization safely requires this
+/// transparent wrapper. Reusing `StreamingMatchWindowExec`'s existing
+/// window-expression codec keeps all distributed `ALL ROWS PER MATCH` queries
+/// working on `56.0.0` for minimal extra code.
+///
+/// Remove this wrapper and its proto codec once bumping the minimum DataFusion
+/// dependency to a release containing the `#27206` fix (`56.1+` or `57+`).
+#[cfg(feature = "proto")]
+#[derive(Debug)]
+pub(crate) struct FilteredWindowAggExec {
+    inner: Arc<dyn ExecutionPlan>,
+    filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
+    /// Per-expression `IGNORE NULLS` flag captured from the logical
+    /// `WindowFunction.params.null_treatment` because DataFusion `56.0.0`'s
+    /// `WindowUDFExpr.ignore_nulls` field is private.
+    ignore_nulls: Vec<bool>,
+}
+
+#[cfg(feature = "proto")]
+impl FilteredWindowAggExec {
+    pub(crate) fn new(
+        inner: Arc<dyn ExecutionPlan>,
+        filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
+        ignore_nulls: Vec<bool>,
+    ) -> Self {
+        debug_assert_eq!(filters.len(), ignore_nulls.len());
+        Self {
+            inner,
+            filters,
+            ignore_nulls,
+        }
+    }
+
+    pub(crate) fn inner(&self) -> &Arc<dyn ExecutionPlan> {
+        &self.inner
+    }
+
+    pub(crate) fn filters(&self) -> &[Option<Arc<dyn PhysicalExpr>>] {
+        &self.filters
+    }
+
+    pub(crate) fn ignore_nulls(&self) -> &[bool] {
+        &self.ignore_nulls
+    }
+}
+
+#[cfg(feature = "proto")]
+impl DisplayAs for FilteredWindowAggExec {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt_as(t, f)
+    }
+}
+
+#[cfg(feature = "proto")]
+impl ExecutionPlan for FilteredWindowAggExec {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.inner.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        self.inner.children()
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        if self.inner.apply_expressions(f)? == TreeNodeRecursion::Stop {
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        for filter in self.filters.iter().flatten() {
+            if f(filter)? == TreeNodeRecursion::Stop {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        self.inner.input_distribution_requirements()
+    }
+
+    #[allow(deprecated)]
+    fn required_input_distribution(&self) -> Vec<Distribution> {
+        self.inner.required_input_distribution()
+    }
+
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        self.inner.required_input_ordering()
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        self.inner.maintains_input_order()
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        self.inner.benefits_from_input_partitioning()
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        self.inner.cardinality_effect()
+    }
+
+    fn limit_behavior(&self) -> datafusion::physical_plan::LimitBehavior {
+        self.inner.limit_behavior()
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.inner.fetch()
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        self.inner.with_fetch(limit).map(|inner| {
+            Arc::new(Self {
+                inner,
+                filters: self.filters.clone(),
+                ignore_nulls: self.ignore_nulls.clone(),
+            }) as Arc<dyn ExecutionPlan>
+        })
+    }
+
+    fn child_stats_requests(
+        &self,
+        partition: Option<usize>,
+    ) -> Vec<datafusion::physical_plan::statistics::ChildStats> {
+        self.inner.child_stats_requests(partition)
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<datafusion::common::Statistics>],
+        args: &datafusion::physical_plan::statistics::StatisticsArgs,
+    ) -> Result<Arc<datafusion::common::Statistics>> {
+        self.inner.statistics_from_inputs(input_stats, args)
+    }
+
+    fn replace_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        options: ReplaceChildrenOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let inner = Arc::clone(&self.inner).replace_children(children, options)?;
+        Ok(Arc::new(Self {
+            inner,
+            filters: self.filters.clone(),
+            ignore_nulls: self.ignore_nulls.clone(),
+        }))
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+    }
+
+    #[allow(deprecated)]
+    fn with_new_children_and_same_properties(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+        )
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        self.inner.execute(partition, context)
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        self.inner.metrics()
+    }
+
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto::protobuf::PhysicalPlanNode>> {
+        crate::proto::running_window::encode_filtered_window_exec(self, ctx).map(Some)
     }
 }
 

@@ -184,22 +184,41 @@ impl PlannedRuntimePolicy {
         self.parallel_qualification
     }
 
+    #[cfg(feature = "proto")]
+    pub(crate) const fn pattern_compile_limits(self) -> PatternCompileLimits {
+        self.pattern_compile_limits
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) const fn compact_paths_disabled(self) -> bool {
+        self.compact_paths_disabled
+    }
+
     pub(in crate::execution) fn apply(
         self,
         mut config: MatchRecognizeConfig,
     ) -> MatchRecognizeConfig {
         config.diagnostics.disable_compact_paths |= self.compact_paths_disabled;
-        config.limits.pattern_max_permute_branches =
-            self.pattern_compile_limits.max_permute_branches;
-        config.limits.pattern_max_nfa_states = self.pattern_compile_limits.max_nfa_states;
-        config.limits.pattern_max_epsilon_closure_entries =
-            self.pattern_compile_limits.max_epsilon_closure_entries;
-        config.limits.pattern_max_dense_transition_cells =
-            self.pattern_compile_limits.max_dense_transition_cells;
+        config.limits.pattern_max_permute_branches = config
+            .limits
+            .pattern_max_permute_branches
+            .min(self.pattern_compile_limits.max_permute_branches);
+        config.limits.pattern_max_nfa_states = config
+            .limits
+            .pattern_max_nfa_states
+            .min(self.pattern_compile_limits.max_nfa_states);
+        config.limits.pattern_max_epsilon_closure_entries = config
+            .limits
+            .pattern_max_epsilon_closure_entries
+            .min(self.pattern_compile_limits.max_epsilon_closure_entries);
+        config.limits.pattern_max_dense_transition_cells = config
+            .limits
+            .pattern_max_dense_transition_cells
+            .min(self.pattern_compile_limits.max_dense_transition_cells);
         config
     }
 
-    fn for_halo(self) -> Self {
+    pub(crate) fn for_halo(self) -> Self {
         Self {
             retention: PartitionRetention::LogicalPartitionBoundaryOnly,
             parallel_qualification: None,
@@ -210,14 +229,14 @@ impl PlannedRuntimePolicy {
 
 /// Input layout, executable program, and display data for the physical operator.
 #[derive(Clone, Debug)]
-pub(in crate::execution) struct BoundMatchPlan {
+pub(crate) struct BoundMatchPlan {
     layout: MatchPlanLayout,
     program: Arc<ExecutableMatchProgram>,
     display: MatchPlanDisplay,
 }
 
 impl BoundMatchPlan {
-    pub(in crate::execution) fn from_checked_parts(
+    pub(crate) fn from_checked_parts(
         layout: MatchPlanLayout,
         program: Arc<ExecutableMatchProgram>,
         display: MatchPlanDisplay,
@@ -227,6 +246,21 @@ impl BoundMatchPlan {
             program,
             display,
         }
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn layout(&self) -> &MatchPlanLayout {
+        &self.layout
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn program(&self) -> &Arc<ExecutableMatchProgram> {
+        &self.program
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn display(&self) -> &MatchPlanDisplay {
+        &self.display
     }
 }
 
@@ -379,6 +413,43 @@ impl MatchRecognizePatternExec {
             candidate_start_core_rows: None,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn from_proto_parts(
+        bound: BoundMatchPlan,
+        policy: PlannedRuntimePolicy,
+        raw_float_groups: bool,
+        candidate_start_core_rows: Option<NonZeroUsize>,
+    ) -> Self {
+        Self {
+            bound,
+            policy,
+            raw_float_groups,
+            candidate_start_core_rows,
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn encode_to_proto(
+        &self,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<datafusion_proto::protobuf::PhysicalPlanNode> {
+        let Self {
+            bound,
+            policy,
+            raw_float_groups,
+            candidate_start_core_rows,
+            metrics: _,
+        } = self;
+        crate::proto::pattern_exec::encode_pattern_exec(
+            bound,
+            *policy,
+            *raw_float_groups,
+            *candidate_start_core_rows,
+            ctx,
+        )
     }
 
     pub(super) fn with_raw_float_groups(mut self, raw_float_groups: bool) -> Self {
@@ -829,6 +900,14 @@ impl ExecutionPlan for MatchRecognizePatternExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner().with_output_rows_skew())
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto::protobuf::PhysicalPlanNode>> {
+        self.encode_to_proto(ctx).map(Some)
     }
 }
 
