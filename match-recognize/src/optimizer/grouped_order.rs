@@ -31,8 +31,9 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::projection::update_expr;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, physical_exprs_equal};
-use datafusion::physical_plan::InputOrderMode;
-use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::aggregates::{
+    AggregateExec, AggregateMode, GroupClusteringMode,
+};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{
     ChildrenPropertiesMode, ReplaceChildrenOptions, replace_children_if_necessary,
@@ -201,7 +202,7 @@ fn try_collapse_aggregate_roundtrip(
         rebuilt_input,
         input_schema,
     )?;
-    if single.input_order_mode() != &InputOrderMode::Sorted
+    if single.group_clustering_mode() != &GroupClusteringMode::Full
         || single.schema() != final_agg.schema()
     {
         return Ok(None);

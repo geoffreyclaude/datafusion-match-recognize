@@ -47,7 +47,7 @@ use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion::physical_plan::aggregates::group_values::{
     GroupValues, new_group_values,
 };
-use datafusion::physical_plan::aggregates::order::GroupOrdering;
+use datafusion::physical_plan::aggregates::order::GroupClustering;
 use group_key::{normalize_group_key_array, normalize_group_key_type};
 
 /// Half-open row range `[start, end)` belonging to one logical partition within
@@ -217,7 +217,7 @@ impl InMemoryGroupedEngine {
             })
             .collect::<Result<Vec<_>>>()?;
         let key_schema = Arc::new(Schema::new(fields));
-        let group_values = new_group_values(key_schema, &GroupOrdering::None)?;
+        let group_values = new_group_values(key_schema, &GroupClustering::None)?;
         let sorter = PartitionSorter::try_new(&order_by, &input_schema)?;
         let order_expr_is_column = order_by
             .iter()

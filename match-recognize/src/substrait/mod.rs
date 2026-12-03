@@ -233,8 +233,8 @@ fn spec_expr_features(spec: &BoundMatchSpec) -> Result<SpecExprFeatures> {
 
 pub use consumer::{
     DecodedMatchRecognizeDetail, DecodedSummaryAggregate, MatchRecognizeBoundary,
-    MatchRecognizeSubstraitConsumer, decode_match_recognize_detail,
-    from_substrait_plan_with_match_recognize,
+    MatchRecognizeSubstraitConsumer, consume_match_recognize_extension_single,
+    decode_match_recognize_detail, from_substrait_plan_with_match_recognize,
 };
 pub use export::export_input;
 pub use producer::{

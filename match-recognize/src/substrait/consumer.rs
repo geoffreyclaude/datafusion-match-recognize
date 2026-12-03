@@ -62,6 +62,122 @@ pub async fn from_substrait_plan_with_match_recognize(
     from_substrait_plan_with_consumer(&consumer, plan).await
 }
 
+/// Consumes a `MATCH_RECOGNIZE` [`ExtensionSingleRel`] using an arbitrary
+/// [`SubstraitConsumer`] for child relations and Substrait expressions.
+///
+/// Hosts that already wrap DataFusion's Substrait consumer (e.g. with custom
+/// table scans, UDTs, or scalar functions) can delegate `MATCH_RECOGNIZE`
+/// `ExtensionSingleRel` nodes here rather than re-implementing payload decoding,
+/// DEFINE validation, semantic-node alignment, and output-schema verification.
+pub async fn consume_match_recognize_extension_single<C>(
+    consumer: &C,
+    state: &SessionState,
+    rel: &ExtensionSingleRel,
+) -> Result<LogicalPlan>
+where
+    C: SubstraitConsumer + Send + Sync,
+{
+    let detail = rel.detail.as_ref().ok_or_else(|| {
+        datafusion::common::DataFusionError::Plan(
+            "ExtensionSingleRel missing detail".to_string(),
+        )
+    })?;
+    if detail.type_url != MATCH_RECOGNIZE_TYPE_URL {
+        return plan_err!(
+            "MATCH_RECOGNIZE Substrait adapter rejected unknown ExtensionSingleRel type URL '{}'",
+            detail.type_url
+        );
+    }
+
+    if matches!(
+        rel.common
+            .as_ref()
+            .and_then(|common| common.emit_kind.as_ref()),
+        Some(EmitKind::Emit(_))
+    ) {
+        return plan_err!(
+            "MATCH_RECOGNIZE Substrait extension does not support ExtensionSingleRel.common.emit"
+        );
+    }
+
+    let input_rel = rel.input.as_ref().ok_or_else(|| {
+        datafusion::common::DataFusionError::Plan(
+            "MATCH_RECOGNIZE ExtensionSingleRel missing input".to_string(),
+        )
+    })?;
+    let input = consumer.consume_rel(input_rel).await?;
+    let (payload, capabilities, boundary) = decode_match_recognize_payload(detail)?;
+    let input = if boundary == MatchRecognizeBoundary::CompletePlan {
+        input
+    } else {
+        sanitize_semantic_node_input(input)?
+    };
+    let decoded = decode_match_recognize_detail_from_payload(
+        consumer,
+        payload,
+        capabilities,
+        boundary,
+        input.schema(),
+    )
+    .await?;
+
+    let mut planning_context = SubstraitPlanningContext { state };
+    validate_define_declaration(&mut planning_context, &input, &decoded)?;
+    let boundary = decoded.boundary;
+    let planned = match boundary {
+        MatchRecognizeBoundary::CompletePlan => {
+            plan_match_recognize_from_source_with_capabilities(
+                &mut planning_context,
+                input,
+                decoded.spec,
+                decoded.capabilities,
+            )?
+        }
+        MatchRecognizeBoundary::RowStreamNode => {
+            plan_match_recognize_node_from_source_with_capabilities(
+                &mut planning_context,
+                input,
+                decoded.spec,
+                decoded.capabilities,
+            )?
+        }
+        MatchRecognizeBoundary::OneRowNode => {
+            plan_match_recognize_native_one_row_node_from_source_with_capabilities(
+                &mut planning_context,
+                input,
+                decoded.spec,
+                decoded.capabilities,
+            )?
+        }
+    };
+    let expected = from_substrait_named_struct(consumer, &decoded.output_schema)?;
+    let expected_types = decoded
+        .output_schema
+        .r#struct
+        .as_ref()
+        .ok_or_else(|| {
+            datafusion::common::DataFusionError::Plan(
+                "MATCH_RECOGNIZE output schema missing struct".to_string(),
+            )
+        })?
+        .types
+        .as_slice();
+    let planned = if boundary == MatchRecognizeBoundary::CompletePlan {
+        planned
+    } else {
+        align_semantic_output(
+            planned,
+            &expected,
+            expected_types,
+            &decoded.retained_passthrough_input_fields,
+            &decoded.prepared_output_fields,
+            &decoded.summary_output_fields,
+        )?
+    };
+    validate_output_schema(&planned, &expected, expected_types, boundary)?;
+    Ok(planned)
+}
+
 /// Substrait consumer that recognizes this package's extension relation and
 /// delegates ordinary relations to DataFusion.
 ///
@@ -176,105 +292,7 @@ impl SubstraitConsumer for MatchRecognizeSubstraitConsumer<'_> {
         &self,
         rel: &ExtensionSingleRel,
     ) -> Result<LogicalPlan> {
-        let detail = rel.detail.as_ref().ok_or_else(|| {
-            datafusion::common::DataFusionError::Plan(
-                "ExtensionSingleRel missing detail".to_string(),
-            )
-        })?;
-        if detail.type_url != MATCH_RECOGNIZE_TYPE_URL {
-            return plan_err!(
-                "MATCH_RECOGNIZE Substrait adapter rejected unknown ExtensionSingleRel type URL '{}'",
-                detail.type_url
-            );
-        }
-
-        if matches!(
-            rel.common
-                .as_ref()
-                .and_then(|common| common.emit_kind.as_ref()),
-            Some(EmitKind::Emit(_))
-        ) {
-            return plan_err!(
-                "MATCH_RECOGNIZE Substrait extension does not support ExtensionSingleRel.common.emit"
-            );
-        }
-
-        let input_rel = rel.input.as_ref().ok_or_else(|| {
-            datafusion::common::DataFusionError::Plan(
-                "MATCH_RECOGNIZE ExtensionSingleRel missing input".to_string(),
-            )
-        })?;
-        let input = self.consume_rel(input_rel).await?;
-        let (payload, capabilities, boundary) = decode_match_recognize_payload(detail)?;
-        let input = if boundary == MatchRecognizeBoundary::CompletePlan {
-            input
-        } else {
-            sanitize_semantic_node_input(input)?
-        };
-        let decoded = decode_match_recognize_detail_from_payload(
-            self,
-            payload,
-            capabilities,
-            boundary,
-            input.schema(),
-        )
-        .await?;
-
-        let mut planning_context = SubstraitPlanningContext { state: self.state };
-        validate_define_declaration(&mut planning_context, &input, &decoded)?;
-        let boundary = decoded.boundary;
-        let planned = match boundary {
-            MatchRecognizeBoundary::CompletePlan => {
-                plan_match_recognize_from_source_with_capabilities(
-                    &mut planning_context,
-                    input,
-                    decoded.spec,
-                    decoded.capabilities,
-                )?
-            }
-            MatchRecognizeBoundary::RowStreamNode => {
-                plan_match_recognize_node_from_source_with_capabilities(
-                    &mut planning_context,
-                    input,
-                    decoded.spec,
-                    decoded.capabilities,
-                )?
-            }
-            MatchRecognizeBoundary::OneRowNode => {
-                plan_match_recognize_native_one_row_node_from_source_with_capabilities(
-                    &mut planning_context,
-                    input,
-                    decoded.spec,
-                    decoded.capabilities,
-                )?
-            }
-        };
-        let expected = from_substrait_named_struct(self, &decoded.output_schema)?;
-        let expected_types = decoded
-            .output_schema
-            .r#struct
-            .as_ref()
-            .ok_or_else(|| {
-                datafusion::common::DataFusionError::Plan(
-                    "MATCH_RECOGNIZE output schema missing struct".to_string(),
-                )
-            })?
-            .types
-            .as_slice();
-        let planned = if boundary == MatchRecognizeBoundary::CompletePlan {
-            planned
-        } else {
-            align_semantic_output(
-                planned,
-                &expected,
-                expected_types,
-                &decoded.retained_passthrough_input_fields,
-                &decoded.prepared_output_fields,
-                &decoded.summary_output_fields,
-            )?
-        };
-        validate_output_schema(&planned, &expected, expected_types, boundary)?;
-        Ok(planned)
+        consume_match_recognize_extension_single(self, self.state, rel).await
     }
 
     async fn consume_extension_leaf(
