@@ -214,9 +214,12 @@ original input plan.
 
 ## Parallel splitting and memory
 
-`HaloChunkExec: core_rows=..., halo_rows=...` identifies a Halo plan. When the
-output needs global match numbers, the plan adds `HaloFinalizeExec` to renumber
-`MATCH_NUMBER` across chunks within each SQL partition.
+`HaloChunkExec: core_rows=..., halo_rows=...` identifies a Halo plan; keyed
+plans without raw float grouping append `, parallel_keyed=true` to both
+`HaloChunkExec` and `HaloFinalizeExec` when chunks and global match numbers run
+in parallel per partition key. When the output needs global match numbers, the
+plan adds `HaloFinalizeExec` to renumber `MATCH_NUMBER` across chunks within
+each SQL partition.
 
 | Metric | Counted value |
 | --- | --- |

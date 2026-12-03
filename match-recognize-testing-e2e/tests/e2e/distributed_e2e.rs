@@ -41,6 +41,7 @@ use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion::physical_plan::{
     Distribution, ExecutionPlan, ExecutionPlanProperties, collect,
 };
@@ -229,6 +230,7 @@ struct DistOptions {
     two_step_threshold: usize,
     dynamic_task_count: bool,
     batch_size: Option<usize>,
+    statistics_registry: Option<StatisticsRegistry>,
 }
 
 impl Default for DistOptions {
@@ -239,6 +241,7 @@ impl Default for DistOptions {
             two_step_threshold: 50,
             dynamic_task_count: false,
             batch_size: None,
+            statistics_registry: None,
         }
     }
 }
@@ -304,21 +307,23 @@ fn build_distributed_ctx(
     if let Some(batch_size) = opts.batch_size {
         cfg = cfg.with_batch_size(batch_size);
     }
+    let mut base_builder = SessionStateBuilder::new()
+        .with_default_features()
+        .with_config(cfg);
+    if let Some(registry) = opts.statistics_registry.clone() {
+        base_builder = base_builder.with_statistics_registry(registry);
+    }
     // Install MATCH_RECOGNIZE components BEFORE `.with_distributed_planner()`
     // so the distributed query planner wraps `MatchRecognizeQueryPlanner`.
-    let mut builder = advanced::configure_builder(
-        SessionStateBuilder::new()
-            .with_default_features()
-            .with_config(cfg),
-    )
-    .with_distributed_worker_resolver(cluster.worker_resolver())
-    .with_distributed_channel_resolver(cluster.channel_resolver())
-    .with_distributed_planner()
-    .with_distributed_desired_task_count_handler(distribution_task_count_guard)
-    .with_distributed_option_extension(opts.mr_config.clone())
-    .with_distributed_metrics_collection(true)?
-    .with_distributed_file_scan_config_bytes_per_partition(1)?
-    .with_distributed_two_step_shuffle_fanout_threshold(opts.two_step_threshold)?;
+    let mut builder = advanced::configure_builder(base_builder)
+        .with_distributed_worker_resolver(cluster.worker_resolver())
+        .with_distributed_channel_resolver(cluster.channel_resolver())
+        .with_distributed_planner()
+        .with_distributed_desired_task_count_handler(distribution_task_count_guard)
+        .with_distributed_option_extension(opts.mr_config.clone())
+        .with_distributed_metrics_collection(true)?
+        .with_distributed_file_scan_config_bytes_per_partition(1)?
+        .with_distributed_two_step_shuffle_fanout_threshold(opts.two_step_threshold)?;
     if opts.dynamic_task_count {
         builder = builder
             .with_distributed_dynamic_task_count(true)?
@@ -356,6 +361,7 @@ struct ParquetFixtures {
     events_dir: PathBuf,
     float_events_dir: PathBuf,
     series_dir: PathBuf,
+    skewed_sorted_dir: PathBuf,
 }
 
 impl ParquetFixtures {
@@ -462,11 +468,46 @@ impl ParquetFixtures {
             .collect::<Result<Vec<_>>>()?;
         write_parquet_shards(&series_dir, &series_schema, series_shards)?;
 
+        // 3b. skewed_sorted: 4 pre-sorted files with heavy-hitter skew (~78% hot (1,10),
+        // ~22% cold (2,20), 1024 total rows) in (k1 ASC, k2 ASC, ts ASC) order.
+        let skewed_sorted_dir = dir.path().join("skewed_sorted");
+        let skewed_schema = Arc::new(Schema::new(vec![
+            Field::new("k1", DataType::Int64, false),
+            Field::new("k2", DataType::Int64, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let skewed_shards = (0..4_i64)
+            .map(|shard| {
+                let rows: Vec<_> = (0..200_i64)
+                    .map(|j| {
+                        let ts = shard * 200 + j + 1;
+                        (1, 10, ts, if ts % 2 == 0 { 5 } else { 25 })
+                    })
+                    .chain((0..56_i64).map(|j| {
+                        let ts = shard * 56 + j + 1;
+                        (2, 20, ts, if ts % 2 == 0 { 5 } else { 30 })
+                    }))
+                    .collect();
+                Ok(RecordBatch::try_new(
+                    Arc::clone(&skewed_schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))),
+                    ],
+                )?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        write_parquet_shards(&skewed_sorted_dir, &skewed_schema, skewed_shards)?;
+
         Ok(Self {
             _dir: dir,
             events_dir,
             float_events_dir,
             series_dir,
+            skewed_sorted_dir,
         })
     }
 
@@ -483,6 +524,22 @@ impl ParquetFixtures {
             )
             .await?;
         }
+        ctx.register_parquet(
+            "skewed_sorted",
+            self.skewed_sorted_dir.to_str().expect("utf8 path"),
+            ParquetReadOptions::default().file_sort_order(vec![
+                vec![
+                    datafusion::prelude::col("k1").sort(true, false),
+                    datafusion::prelude::col("k2").sort(true, false),
+                    datafusion::prelude::col("ts").sort(true, false),
+                ],
+                vec![
+                    datafusion::prelude::col("k1").sort(true, false),
+                    datafusion::prelude::col("ts").sort(true, false),
+                ],
+            ]),
+        )
+        .await?;
         Ok(())
     }
 }
@@ -1331,6 +1388,298 @@ async fn distributed_broadcast_join_with_multi_task_probe_matches_single_node()
     assert!(
         union_stage_multi_task,
         "expected multi-task broadcast join over DistributedUnionExec:\n{union_plan}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn distributed_parallel_keyed_halo_matches_single_node() -> Result<()> {
+    use datafusion::arrow::array::StringViewArray;
+    use datafusion::common::Statistics;
+    use datafusion::common::stats::{ColumnStatistics, Precision};
+    use datafusion::physical_plan::operator_statistics::{
+        ClosureStatisticsProvider, StatisticsResult,
+    };
+
+    let fixtures = ParquetFixtures::create()?;
+    let cluster = DistributedCluster::new(None)?;
+    let extra_dir = TempDir::new()
+        .map_err(|e| DataFusionError::Execution(format!("create tempdir: {e}")))?;
+
+    // Extra fixture A: skewed_2d (4 files, composite nullable (k1, k2), 1024 rows).
+    let skewed_2d_dir = extra_dir.path().join("skewed_2d");
+    let s2 = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Int64, true),
+        Field::new("k2", DataType::Utf8, true),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let shards_2d = (0..4_i64)
+        .map(|shard| {
+            let mut rows = Vec::with_capacity(256);
+            for (k1, k2, n) in [
+                (None, Some("cold"), 32_i64),
+                (Some(1), Some("hot"), 192),
+                (Some(1), None, 32),
+            ] {
+                for j in 0..n {
+                    let ts = shard * n + j + 1;
+                    rows.push((k1, k2, ts, if ts % 2 == 0 { 5 } else { 25 }));
+                }
+            }
+            Ok(RecordBatch::try_new(
+                Arc::clone(&s2),
+                vec![
+                    Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.0))),
+                    Arc::new(StringArray::from_iter(rows.iter().map(|r| r.1))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))),
+                ],
+            )?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    write_parquet_shards(&skewed_2d_dir, &s2, shards_2d)?;
+
+    // Extra fixture B: interleaved_utf8view (4 files, nullable Utf8View keys,
+    // globally interleaved timestamps `j * 4 + shard + 1` across files, 1024 rows).
+    let utf8v_dir = extra_dir.path().join("interleaved_utf8view");
+    let s_uv = Arc::new(Schema::new(vec![
+        Field::new("k_str", DataType::Utf8View, true),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let shards_uv = (0..4_i64)
+        .map(|shard| {
+            let mut rows = Vec::with_capacity(256);
+            for (key, n) in [
+                (Some("hot_long_string_key_exceeding_inline_view"), 160_i64),
+                (Some("cold_key"), 48),
+                (None, 48),
+            ] {
+                for j in 0..n {
+                    let ts = j * 4 + shard + 1;
+                    rows.push((key, ts, if ts % 2 == 0 { 5 } else { 25 }));
+                }
+            }
+            Ok(RecordBatch::try_new(
+                Arc::clone(&s_uv),
+                vec![
+                    Arc::new(StringViewArray::from_iter(rows.iter().map(|r| r.0))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                ],
+            )?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    write_parquet_shards(&utf8v_dir, &s_uv, shards_uv)?;
+
+    // Unified low-NDV statistics provider covering skewed_sorted, skewed_2d, and interleaved_utf8view.
+    let mut registry = StatisticsRegistry::new();
+    registry.register(Arc::new(ClosureStatisticsProvider::with_matches(
+        |plan| {
+            plan.children().is_empty()
+                && (plan.schema().index_of("k1").is_ok()
+                    || plan.schema().index_of("k_str").is_ok())
+        },
+        |plan, _| {
+            let mut stats = Statistics::new_unknown(plan.schema().as_ref());
+            stats.num_rows = Precision::Exact(1024);
+            for key in ["k1", "k2", "k_str"] {
+                if let Ok(idx) = plan.schema().index_of(key) {
+                    let is_nullable_k = plan.schema().field(idx).is_nullable();
+                    let (ndv, nulls) = match (key, is_nullable_k) {
+                        ("k_str", _) => (2, 192),
+                        (_, true) => (1, 128),
+                        _ => (2, 0),
+                    };
+                    stats.column_statistics[idx] = ColumnStatistics::new_unknown()
+                        .with_null_count(Precision::Exact(nulls))
+                        .with_distinct_count(Precision::Exact(ndv));
+                }
+            }
+            Ok(StatisticsResult::Computed(stats.into()))
+        },
+    )));
+
+    let mut single_mr = MatchRecognizeConfig::default();
+    single_mr.diagnostics.disable_parallel_no_partition = true;
+    let single_ctx = build_single_node_ctx(single_mr)?;
+    let mut dist_mr = MatchRecognizeConfig::default();
+    dist_mr.scheduler.parallel_no_partition_min_rows_per_task = 16;
+    let dist_ctx = build_distributed_ctx(
+        &cluster,
+        &DistOptions {
+            mr_config: dist_mr.clone(),
+            target_partitions: 16,
+            two_step_threshold: usize::MAX,
+            batch_size: Some(16),
+            statistics_registry: Some(registry.clone()),
+            ..Default::default()
+        },
+    )?;
+    let two_phase_ctx = build_distributed_ctx(
+        &cluster,
+        &DistOptions {
+            mr_config: dist_mr,
+            target_partitions: 16,
+            two_step_threshold: 1,
+            batch_size: Some(16),
+            statistics_registry: Some(registry),
+            ..Default::default()
+        },
+    )?;
+
+    let opts_2d = ParquetReadOptions::default().file_sort_order(vec![vec![
+        datafusion::prelude::col("k1").sort(true, true),
+        datafusion::prelude::col("k2").sort(false, false),
+        datafusion::prelude::col("ts").sort(true, false),
+    ]]);
+    let opts_uv = ParquetReadOptions::default().file_sort_order(vec![vec![
+        datafusion::prelude::col("k_str").sort(true, false),
+        datafusion::prelude::col("ts").sort(true, false),
+    ]]);
+    for ctx in [&single_ctx, &dist_ctx, &two_phase_ctx] {
+        fixtures.register_all(ctx).await?;
+        ctx.register_parquet(
+            "skewed_2d",
+            skewed_2d_dir.to_str().unwrap(),
+            opts_2d.clone(),
+        )
+        .await?;
+        ctx.register_parquet(
+            "interleaved_utf8view",
+            utf8v_dir.to_str().unwrap(),
+            opts_uv.clone(),
+        )
+        .await?;
+    }
+
+    let distributed_route_summary = |ascii: &str| -> String {
+        let mut nodes = Vec::new();
+        for raw in ascii.lines() {
+            let line = raw
+                .trim()
+                .trim_start_matches(['┌', '├', '└', '│', '─', ' ']);
+            let tag = if line.contains("NetworkShuffleExec") {
+                Some("NetworkShuffle")
+            } else if line.contains("NetworkCoalesceExec") {
+                Some("NetworkCoalesce")
+            } else if line.starts_with("HaloChunkExec:") {
+                if line.contains("parallel_keyed=true") {
+                    Some("HaloChunk(pk)")
+                } else {
+                    Some("HaloChunk")
+                }
+            } else if line.starts_with("HaloFinalizeExec:") {
+                if line.contains("parallel_keyed=true") {
+                    Some("HaloFinalize(pk)")
+                } else {
+                    Some("HaloFinalize")
+                }
+            } else if line.starts_with("MatchRecognizePatternExec:") {
+                Some("Matcher")
+            } else if line.starts_with("AggregateExec: mode=Single") {
+                Some("Agg(Single)")
+            } else if line.starts_with("AggregateExec:") {
+                Some("Agg")
+            } else if line.starts_with("SortExec:") {
+                Some("Sort")
+            } else if line.starts_with("CoalescePartitionsExec:") {
+                Some("Coalesce")
+            } else {
+                None
+            };
+            if let Some(t) = tag {
+                nodes.push(t);
+            }
+        }
+        nodes.join(" -> ")
+    };
+
+    let sql_single_key_mn = "SELECT k1, mn, first_ts, last_val FROM skewed_sorted MATCH_RECOGNIZE (
+                                 PARTITION BY k1 ORDER BY ts
+                                 MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts, LAST(val) AS last_val
+                                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+                             ) ORDER BY k1, mn";
+    let cases: &[(&str, &SessionContext, &str)] = &[
+        ("single-key + MATCH_NUMBER", &dist_ctx, sql_single_key_mn),
+        ("single-key TwoPhase shuffle", &two_phase_ctx, sql_single_key_mn),
+        (
+            "single-key omitted key",
+            &dist_ctx,
+            "SELECT mn, first_ts, last_val FROM skewed_sorted MATCH_RECOGNIZE (
+                 PARTITION BY k1 ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts, LAST(val) AS last_val
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) ORDER BY first_ts, mn, last_val",
+        ),
+        (
+            "single-key ARRAY_AGG (private chunk)",
+            &dist_ctx,
+            "SELECT k1, first_ts, vals FROM skewed_sorted MATCH_RECOGNIZE (
+                 PARTITION BY k1 ORDER BY ts
+                 MEASURES FIRST(ts) AS first_ts, ARRAY_AGG(val ORDER BY ts) AS vals
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) ORDER BY k1, first_ts",
+        ),
+        (
+            "composite (k1, k2)",
+            &dist_ctx,
+            "SELECT k1, k2, mn, first_ts, last_val FROM skewed_sorted MATCH_RECOGNIZE (
+                 PARTITION BY k1, k2 ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts, LAST(val) AS last_val
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) ORDER BY k1, k2, mn",
+        ),
+        (
+            "nullable composite (hidden k1)",
+            &dist_ctx,
+            "SELECT k2, mn, first_ts FROM skewed_2d MATCH_RECOGNIZE (
+                 PARTITION BY k1, k2 ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) ORDER BY k2 NULLS LAST, first_ts, mn",
+        ),
+        (
+            "nullable composite ALL ROWS SKIP TO NEXT",
+            &dist_ctx,
+            "SELECT k1, k2, mn, ts, val FROM skewed_2d MATCH_RECOGNIZE (
+                 PARTITION BY k1, k2 ORDER BY ts MEASURES MATCH_NUMBER() AS mn
+                 ALL ROWS PER MATCH AFTER MATCH SKIP TO NEXT ROW PATTERN (A B)
+                 DEFINE A AS val < 10, B AS val >= 20
+             ) ORDER BY k1 NULLS FIRST, k2 DESC NULLS LAST, mn, ts",
+        ),
+        (
+            "interleaved Utf8View",
+            &dist_ctx,
+            "SELECT k_str, mn, first_ts, last_val FROM interleaved_utf8view MATCH_RECOGNIZE (
+                 PARTITION BY k_str ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts, LAST(val) AS last_val
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) ORDER BY k_str NULLS LAST, mn",
+        ),
+    ];
+
+    let mut route_transcript = Vec::new();
+    for (label, dctx, sql) in cases {
+        let ascii = assert_distributed_parity(&single_ctx, dctx, sql, &[], false)
+            .await
+            .map_err(|e| DataFusionError::Execution(format!("{label}: {e}")))?;
+        assert!(!ascii.contains("__mr_halo_group_id"), "{label}:\n{ascii}");
+        route_transcript
+            .push(format!("{label} => {}", distributed_route_summary(&ascii)));
+    }
+    assert_eq!(
+        route_transcript.join("\n"),
+        "\
+single-key + MATCH_NUMBER => NetworkCoalesce -> HaloFinalize(pk) -> NetworkShuffle -> Matcher -> NetworkShuffle -> HaloChunk(pk) -> NetworkShuffle
+single-key TwoPhase shuffle => NetworkCoalesce -> HaloFinalize(pk) -> NetworkShuffle -> Matcher -> NetworkShuffle -> HaloChunk(pk) -> NetworkShuffle
+single-key omitted key => NetworkCoalesce -> Sort -> HaloFinalize(pk) -> NetworkShuffle -> Matcher -> NetworkShuffle -> HaloChunk(pk) -> NetworkShuffle
+single-key ARRAY_AGG (private chunk) => NetworkCoalesce -> Sort -> Agg(Single) -> Matcher -> NetworkShuffle -> HaloChunk(pk) -> NetworkShuffle
+composite (k1, k2) => NetworkCoalesce -> HaloFinalize(pk) -> NetworkShuffle -> Matcher -> NetworkShuffle -> HaloChunk(pk) -> NetworkShuffle
+nullable composite (hidden k1) => NetworkCoalesce -> Sort -> HaloFinalize(pk) -> NetworkShuffle -> Matcher -> NetworkShuffle -> HaloChunk(pk) -> NetworkShuffle
+nullable composite ALL ROWS SKIP TO NEXT => NetworkCoalesce -> Sort -> HaloFinalize(pk) -> NetworkShuffle -> Matcher -> NetworkShuffle -> HaloChunk(pk) -> NetworkShuffle
+interleaved Utf8View => NetworkCoalesce -> HaloFinalize(pk) -> NetworkShuffle -> Matcher -> NetworkShuffle -> HaloChunk(pk) -> NetworkShuffle"
     );
     Ok(())
 }

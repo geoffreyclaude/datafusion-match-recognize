@@ -63,6 +63,7 @@ impl PhysicalOptimizerRule for MatchRecognizePhysicalOptimizer {
         // SanityCheckPlan.
         let plan = repair_requirements::optimize(plan, context)?;
         let plan = grouped_order::collapse_roundrobin_window_roundtrip(plan)?;
+        let plan = grouped_order::preserve_halo_repartition_order(plan)?;
         // Tightening WITH UNMATCHED can make whole-partition pruning legal.
         let plan = if config
             .extensions

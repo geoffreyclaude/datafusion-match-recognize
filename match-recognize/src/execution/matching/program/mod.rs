@@ -329,6 +329,25 @@ impl ExecutableMatchProgram {
         Ok(cloned)
     }
 
+    /// Clone this sealed program with additional planner-owned input columns
+    /// carried through the match output (e.g., hidden `PARTITION BY` keys and
+    /// `HALO_CHUNK_ID` for parallel keyed Halo finalization).
+    pub(crate) fn with_appended_passthroughs(
+        &self,
+        input_schema: &SchemaRef,
+        input_indices: &[usize],
+    ) -> Result<Self> {
+        let output = self.output_plan().with_appended_passthroughs(
+            input_schema.as_ref(),
+            input_indices,
+            self.compiled_automaton().as_ref(),
+        )?;
+
+        let mut cloned = self.with_filtered_output(output)?;
+        cloned.input_schema = Arc::clone(input_schema);
+        Ok(cloned)
+    }
+
     pub(crate) fn aggregate_programs(&self) -> &[AggregateProgram] {
         &self.aggregate_programs
     }
