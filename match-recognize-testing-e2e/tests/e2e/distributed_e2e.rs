@@ -267,10 +267,11 @@ fn is_broadcast_child(child: &dyn ExecutionPlan) -> bool {
 }
 
 /// Pin stages containing `SinglePartition` operators (except broadcast-join
-/// build children) or unshuffled `KeyPartitioned` operators (where DataFusion
-/// omitted a local shuffle because the leaf scan has 1 partition) to a single
-/// task so `datafusion-distributed` does not split a 1-file multi-row-group
-/// scan across workers beneath them.
+/// build children), unshuffled `KeyPartitioned` operators (where DataFusion
+/// omitted a local shuffle because the leaf scan has 1 partition), or
+/// 1-partition operators with an absorbed global `LIMIT` (`fetch().is_some()`)
+/// to a single task so `datafusion-distributed` does not split rows or multiply
+/// limits across workers.
 fn distribution_task_count_guard(
     ev: DesiredTaskCountEvent<'_>,
 ) -> Option<Result<DesiredTaskCountEventResponse>> {
@@ -289,7 +290,10 @@ fn distribution_task_count_guard(
                     !matches!(child.output_partitioning(), Partitioning::Hash(_, _))
                 }
             });
-    needs_single_task.then(|| Ok(DesiredTaskCountEventResponse::exactly_one()))
+    let absorbs_global_limit =
+        ev.plan.fetch().is_some() && ev.plan.output_partitioning().partition_count() <= 1;
+    (needs_single_task || absorbs_global_limit)
+        .then(|| Ok(DesiredTaskCountEventResponse::exactly_one()))
 }
 
 fn build_distributed_ctx(
@@ -1041,6 +1045,140 @@ async fn distributed_single_file_multi_row_group_preserves_single_partition_sema
             "single_file_4rg_{label} mismatch"
         );
     }
+
+    // 3. Unpartitioned Halo over the same 1-file 4-RG sorted file: guard pins
+    // single-partition HaloChunkExec to 1 task instead of splitting row groups.
+    let mut no_halo = MatchRecognizeConfig::default();
+    no_halo.diagnostics.disable_parallel_no_partition = true;
+    let halo_single = build_single_node_ctx(no_halo)?;
+    let mut dist_halo_mr = MatchRecognizeConfig::default();
+    dist_halo_mr
+        .scheduler
+        .parallel_no_partition_min_rows_per_task = 64;
+    let halo_dist = build_distributed_ctx(
+        &cluster,
+        &DistOptions {
+            mr_config: dist_halo_mr,
+            target_partitions: 4,
+            batch_size: Some(16),
+            ..Default::default()
+        },
+    )?;
+    let sorted_opts = ParquetReadOptions::default()
+        .file_sort_order(vec![vec![datafusion::prelude::col("ts").sort(true, false)]]);
+    for ctx in [&halo_single, &halo_dist] {
+        ctx.register_parquet("rg_sorted", &path_str, sorted_opts.clone())
+            .await?;
+    }
+    let halo_sql = "SELECT mn, first_ts, last_val FROM rg_sorted MATCH_RECOGNIZE (
+                        ORDER BY ts MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts, LAST(val) AS last_val
+                        ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val = 10, B AS val = 20
+                    ) ORDER BY mn";
+    let halo_plan = halo_dist
+        .sql(halo_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let halo_ascii = display_plan_ascii(halo_plan.as_ref(), false);
+    assert!(
+        halo_ascii.contains("HaloChunkExec") && halo_ascii.contains("HaloFinalizeExec"),
+        "expected Halo plan:\n{halo_ascii}"
+    );
+    assert_eq!(
+        normalize_batches(&collect(halo_plan, halo_dist.task_ctx()).await?, false)?,
+        normalize_batches(&collect_sql(&halo_single, halo_sql).await?, false)?,
+        "single_file_4rg_unpart_halo mismatch"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn distributed_limit_fetch_matches_single_node() -> Result<()> {
+    let fixtures = ParquetFixtures::create()?;
+    let cluster = DistributedCluster::new(None)?;
+
+    // 1. LIMIT fetch pushdown across workers (LIMIT 5, LIMIT 3 OFFSET 2, LIMIT 0).
+    let limit_single = build_single_node_ctx(MatchRecognizeConfig::default())?;
+    let limit_dist = build_distributed_ctx(&cluster, &DistOptions::default())?;
+    fixtures.register_all(&limit_single).await?;
+    fixtures.register_all(&limit_dist).await?;
+    let base_sql = "SELECT k, mn, last_val FROM events MATCH_RECOGNIZE (
+                        PARTITION BY k ORDER BY ts
+                        MEASURES MATCH_NUMBER() AS mn, LAST(val) AS last_val
+                        ONE ROW PER MATCH PATTERN (A B+) DEFINE A AS val < 25, B AS val >= 25
+                    )";
+    let triples = |batches: &[RecordBatch]| -> Vec<(i64, i64, i64)> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                let c = |i| b.column(i).as_any().downcast_ref::<Int64Array>().unwrap();
+                let (ks, mns, vals) = (c(0), c(1), c(2));
+                (0..b.num_rows()).map(move |r| (ks.value(r), mns.value(r), vals.value(r)))
+            })
+            .collect()
+    };
+    let valid_rows: std::collections::HashSet<_> =
+        triples(&collect_sql(&limit_single, base_sql).await?)
+            .into_iter()
+            .collect();
+    for (clause, fetch, expected_rows) in [("LIMIT 5", 5, 5), ("LIMIT 3 OFFSET 2", 5, 3)]
+    {
+        let sql = format!("{base_sql} {clause}");
+        let plan = limit_dist.sql(&sql).await?.create_physical_plan().await?;
+        let ascii = display_plan_ascii(plan.as_ref(), false);
+        assert!(
+            ascii.contains("MatchRecognizePatternExec:")
+                && ascii.contains(&format!(", fetch={fetch}")),
+            "expected fetch={fetch}:\n{ascii}"
+        );
+        let rows = triples(&collect(plan, limit_dist.task_ctx()).await?);
+        assert_eq!(rows.len(), expected_rows);
+        assert!(
+            rows.iter().all(|r| valid_rows.contains(r)),
+            "unexpected {rows:?}"
+        );
+    }
+    assert_eq!(
+        collect_sql(&limit_dist, &format!("{base_sql} LIMIT 0"))
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        0
+    );
+
+    // 2. Non-head tp=1 absorbed LIMIT 5 stays pinned to 1 task instead of multiplying rows.
+    let tp1_dist = build_distributed_ctx(
+        &cluster,
+        &DistOptions {
+            target_partitions: 1,
+            ..Default::default()
+        },
+    )?;
+    fixtures.register_all(&tp1_dist).await?;
+    let nh_batches = collect_sql(
+        &tp1_dist,
+        "WITH u AS (SELECT k, ts, val FROM events UNION ALL SELECT k + 100 AS k, ts, val FROM events),
+              limited AS (
+                  SELECT k, first_ts FROM u MATCH_RECOGNIZE (
+                      PARTITION BY k ORDER BY ts MEASURES FIRST(ts) AS first_ts
+                      ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 25, B AS val >= 25
+                  ) LIMIT 5
+              ),
+              combined AS (SELECT k FROM limited UNION ALL SELECT k FROM events WHERE k = -999999)
+         SELECT SUM(cnt) AS total_rows FROM (SELECT k, COUNT(*) AS cnt FROM combined GROUP BY k)",
+    )
+    .await?;
+    let nh_total = nh_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(
+        nh_total, 5,
+        "non-head tp=1 absorbed LIMIT 5 emitted {nh_total} rows"
+    );
     Ok(())
 }
 

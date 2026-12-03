@@ -30,7 +30,8 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ColumnStatistics;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::execution_plan::{
-    ChildrenPropertiesMode, ReplaceChildrenOptions, Statistics,
+    Boundedness, ChildrenPropertiesMode, EmissionType, PlanProperties,
+    ReplaceChildrenOptions, Statistics,
 };
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -279,6 +280,12 @@ pub struct MatchRecognizePatternExec {
     raw_float_groups: bool,
     /// Rows where a match may start within each physical halo partition.
     candidate_start_core_rows: Option<NonZeroUsize>,
+    /// Optional per-partition row limit pushed down by `LimitPushdown`.
+    pub(super) fetch: Option<usize>,
+    /// True when `fetch` was absorbed from a global `LIMIT` on a 1-partition
+    /// matcher, pinning `input_distribution_requirements` to `SinglePartition`
+    /// even if a child operator fans out during `EnsureRequirements`.
+    single_partition_fetch: bool,
     /// Baseline metrics shared by partition-local streams.
     metrics: ExecutionPlanMetricsSet,
 }
@@ -376,7 +383,7 @@ impl MatchRecognizePatternExec {
                 "MATCH_RECOGNIZE replacement child schema must equal the prepared input schema"
             );
         }
-        let layout = match properties_mode {
+        let mut layout = match properties_mode {
             ChildrenPropertiesMode::Keep
                 if self.grouped_input().is_none()
                     && input.downcast_ref::<HashGroupedOrderExec>().is_none() =>
@@ -391,6 +398,7 @@ impl MatchRecognizePatternExec {
                 .layout
                 .rebuild_with_input(input, self.program().as_ref())?,
         };
+        adjust_cache_for_fetch(&mut layout, self.fetch);
         Ok(Self {
             bound: BoundMatchPlan::from_checked_parts(
                 layout,
@@ -400,6 +408,8 @@ impl MatchRecognizePatternExec {
             policy: self.policy,
             raw_float_groups: self.raw_float_groups,
             candidate_start_core_rows: self.candidate_start_core_rows,
+            fetch: self.fetch,
+            single_partition_fetch: self.single_partition_fetch,
             metrics: ExecutionPlanMetricsSet::new(),
         })
     }
@@ -411,22 +421,30 @@ impl MatchRecognizePatternExec {
             policy,
             raw_float_groups: false,
             candidate_start_core_rows: None,
+            fetch: None,
+            single_partition_fetch: false,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
 
     #[cfg(feature = "proto")]
     pub(crate) fn from_proto_parts(
-        bound: BoundMatchPlan,
+        mut bound: BoundMatchPlan,
         policy: PlannedRuntimePolicy,
         raw_float_groups: bool,
         candidate_start_core_rows: Option<NonZeroUsize>,
+        fetch: Option<usize>,
+        single_partition_fetch: bool,
     ) -> Self {
+        adjust_cache_for_fetch(&mut bound.layout, fetch);
+        let single_partition_fetch = fetch.is_some() && single_partition_fetch;
         Self {
             bound,
             policy,
             raw_float_groups,
             candidate_start_core_rows,
+            fetch,
+            single_partition_fetch,
             metrics: ExecutionPlanMetricsSet::new(),
         }
     }
@@ -441,6 +459,8 @@ impl MatchRecognizePatternExec {
             policy,
             raw_float_groups,
             candidate_start_core_rows,
+            fetch,
+            single_partition_fetch,
             metrics: _,
         } = self;
         crate::proto::pattern_exec::encode_pattern_exec(
@@ -448,6 +468,8 @@ impl MatchRecognizePatternExec {
             *policy,
             *raw_float_groups,
             *candidate_start_core_rows,
+            *fetch,
+            *single_partition_fetch,
             ctx,
         )
     }
@@ -533,7 +555,8 @@ impl MatchRecognizePatternExec {
         });
         let chunk_input_expr = Arc::new(Column::new(HALO_CHUNK_ID, chunk_input_index))
             as Arc<dyn PhysicalExpr>;
-        let mut private_input_exprs = Vec::with_capacity(1 + usize::from(keyed));
+        let mut private_input_exprs =
+            Vec::with_capacity(1 + usize::from(group_input_expr.is_some()));
         if let Some(group_input_expr) = &group_input_expr {
             private_input_exprs.push(Arc::clone(group_input_expr));
         }
@@ -698,9 +721,7 @@ impl ExecutionPlan for MatchRecognizePatternExec {
         Self::static_name()
     }
 
-    fn properties(
-        &self,
-    ) -> &Arc<datafusion::physical_plan::execution_plan::PlanProperties> {
+    fn properties(&self) -> &Arc<PlanProperties> {
         &self.bound.layout.cache
     }
 
@@ -745,13 +766,63 @@ impl ExecutionPlan for MatchRecognizePatternExec {
         )
     }
 
+    fn fetch(&self) -> Option<usize> {
+        self.fetch
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let mut bound = self.bound.clone();
+        if self.fetch.is_some() && (limit.is_none() || self.fetch == Some(0)) {
+            bound.layout = self
+                .bound
+                .layout
+                .rebuild_with_input(
+                    Arc::clone(&self.bound.layout.input),
+                    self.program().as_ref(),
+                )
+                .ok()?;
+        }
+        adjust_cache_for_fetch(&mut bound.layout, limit);
+        let single_partition_fetch = limit.is_some()
+            && (self.single_partition_fetch
+                || self.properties().output_partitioning().partition_count() == 1);
+        Some(Arc::new(Self {
+            bound,
+            policy: self.policy,
+            raw_float_groups: self.raw_float_groups,
+            candidate_start_core_rows: self.candidate_start_core_rows,
+            fetch: limit,
+            single_partition_fetch,
+            metrics: ExecutionPlanMetricsSet::new(),
+        }))
+    }
+
     fn execute(
         &self,
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         log::debug!("Executing MatchRecognizePatternExec for partition {partition}");
-        let flush_threshold = context.session_config().batch_size();
+        let partition_count = self.properties().output_partitioning().partition_count();
+        if partition >= partition_count {
+            return internal_err!(
+                "MatchRecognizePatternExec invalid partition {partition} (expected < {partition_count})"
+            );
+        }
+        if self.fetch == Some(0) {
+            datafusion::physical_plan::metrics::BaselineMetrics::new(
+                &self.metrics,
+                partition,
+            )
+            .done();
+            return Ok(Box::pin(
+                datafusion::physical_plan::EmptyRecordBatchStream::new(self.schema()),
+            ));
+        }
+        let base_flush = context.session_config().batch_size().max(1);
+        let flush_threshold = self
+            .fetch
+            .map_or(base_flush, |limit| base_flush.min(limit).max(1));
 
         // Read session settings when registered; otherwise use the defaults.
         let mr_config = context
@@ -791,18 +862,24 @@ impl ExecutionPlan for MatchRecognizePatternExec {
                 .interleaves_logical_partitions
         );
 
+        // Small cores need session-sized batches; large cores must not shrink
+        // their output batches and stall workers behind the ordered merge.
+        // When `fetch` is set, clamp coalescing to `fetch` so we flush and stop early.
+        let output_batch_size = self.candidate_start_core_rows.and_then(|core| {
+            let target = core.get().max(flush_threshold);
+            let target = self.fetch.map_or(target, |limit| target.min(limit).max(1));
+            NonZeroUsize::new(target)
+        });
+
         execute_pattern(ExecutePatternInput {
             input: input_stream,
             program: Arc::clone(&self.bound.program),
             partition_by_sort_keys: self.partition_by_sort_keys()?,
             retention: self.policy.retention(),
             candidate_start_core_rows: self.candidate_start_core_rows,
-            // Small cores need session-sized batches; large cores must not shrink
-            // their output batches and stall workers behind the ordered merge.
-            output_batch_size: self
-                .candidate_start_core_rows
-                .and_then(|core| NonZeroUsize::new(core.get().max(flush_threshold))),
+            output_batch_size,
             flush_threshold,
+            fetch: self.fetch,
             config: mr_config,
             metrics_set: self.metrics.clone(),
             task_context: context,
@@ -817,7 +894,7 @@ impl ExecutionPlan for MatchRecognizePatternExec {
     fn statistics_from_inputs(
         &self,
         input_stats: &[Arc<Statistics>],
-        _args: &StatisticsArgs,
+        args: &StatisticsArgs,
     ) -> Result<Arc<Statistics>> {
         let [input_stats] = input_stats else {
             return internal_err!(
@@ -825,10 +902,34 @@ impl ExecutionPlan for MatchRecognizePatternExec {
                 input_stats.len()
             );
         };
-        Ok(Arc::new(compute_partition_statistics(
-            input_stats.as_ref(),
-            self.program(),
-        )))
+        let n_partitions = self.properties().output_partitioning().partition_count();
+        if self.fetch == Some(0)
+            || (self.fetch.is_some() && args.partition().is_none() && n_partitions == 0)
+        {
+            let mut empty = Statistics::new_unknown(&self.schema());
+            empty.num_rows = Precision::Exact(0);
+            empty.total_byte_size = Precision::Exact(0);
+            for col in &mut empty.column_statistics {
+                col.null_count = Precision::Exact(0);
+                col.distinct_count = Precision::Exact(0);
+                col.byte_size = Precision::Exact(0);
+            }
+            return Ok(Arc::new(empty));
+        }
+        let stats = compute_partition_statistics(input_stats.as_ref(), self.program());
+        let Some(fetch) = self.fetch else {
+            return Ok(Arc::new(stats));
+        };
+        // `self.fetch` stops each output partition independently, matching
+        // DataFusion's per-partition fetch statistics contract.
+        let stats = if args.partition().is_some() || n_partitions <= 1 {
+            stats.with_fetch(Some(fetch), 0, 1)?
+        } else {
+            stats
+                .with_fetch(Some(fetch.saturating_mul(n_partitions)), 0, 1)?
+                .to_inexact()
+        };
+        Ok(Arc::new(stats))
     }
 
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
@@ -868,6 +969,19 @@ impl ExecutionPlan for MatchRecognizePatternExec {
                 datafusion::physical_plan::Distribution::UnspecifiedDistribution,
             ]);
         }
+        // Once a global LIMIT is absorbed into `self.fetch` on a 1-partition
+        // matcher, pin the input to `SinglePartition` so re-running
+        // `EnsureRequirements` cannot fan out a keyed `HashGroupedOrderExec`
+        // below to N partitions and multiply the enforced limit by N. Keep
+        // `KeyPartitioned` for multi-partition matchers (where `GlobalLimitExec`
+        // sits above `CoalescePartitionsExec`) and 0-partition hash plans.
+        if self.single_partition_fetch
+            && self.properties().output_partitioning().partition_count() > 0
+        {
+            return InputDistributionRequirements::new(vec![
+                datafusion::physical_plan::Distribution::SinglePartition,
+            ]);
+        }
         let keys = self.partition_keys();
 
         let distribution = if keys.is_empty() {
@@ -895,7 +1009,10 @@ impl ExecutionPlan for MatchRecognizePatternExec {
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        vec![!self.can_bypass_ordering_for_never()]
+        // Once a global LIMIT is absorbed into `self.fetch` on a 1-partition
+        // matcher, re-running `EnsureRequirements` must not fan out its input
+        // to N partitions (which would multiply the enforced limit by N).
+        vec![!self.can_bypass_ordering_for_never() && self.fetch.is_none()]
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -908,6 +1025,27 @@ impl ExecutionPlan for MatchRecognizePatternExec {
         ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
     ) -> Result<Option<datafusion_proto::protobuf::PhysicalPlanNode>> {
         self.encode_to_proto(ctx).map(Some)
+    }
+}
+
+fn adjust_cache_for_fetch(layout: &mut MatchPlanLayout, fetch: Option<usize>) {
+    let Some(limit) = fetch else {
+        return;
+    };
+    let should_bound = limit == 0
+        || (matches!(
+            layout.cache.boundedness,
+            Boundedness::Unbounded {
+                requires_infinite_memory: false
+            }
+        ) && matches!(
+            layout.cache.emission_type,
+            EmissionType::Incremental | EmissionType::Both
+        ));
+    if should_bound && layout.cache.boundedness != Boundedness::Bounded {
+        let updated =
+            PlanProperties::clone(&layout.cache).with_boundedness(Boundedness::Bounded);
+        layout.cache = Arc::new(updated);
     }
 }
 

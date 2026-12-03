@@ -2071,3 +2071,760 @@ async fn grouped_selected_summaries_over_nested_materialized_ctes() -> Result<()
     }
     Ok(())
 }
+
+#[cfg(feature = "sql")]
+fn plan_display(plan: &dyn ExecutionPlan) -> String {
+    datafusion::physical_plan::displayable(plan)
+        .indent(true)
+        .to_string()
+}
+
+/// Compact, human-readable operator route summary for inline transcript tests
+/// (projects only routing-significant operators so tests stay resilient to
+/// incidental DataFusion EXPLAIN formatting changes).
+#[cfg(feature = "sql")]
+fn plan_route_summary(plan: &dyn ExecutionPlan) -> String {
+    fn field_val<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+        let rest = line.split_once(key)?.1;
+        Some(rest.split([',', ']', ' ']).next().unwrap_or(rest))
+    }
+    fn strip_col_indices(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '@' && chars.peek().is_some_and(char::is_ascii_digit) {
+                while chars.peek().is_some_and(char::is_ascii_digit) {
+                    chars.next();
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    let mut nodes = Vec::new();
+    for raw in plan_display(plan).lines() {
+        let line = raw.trim();
+        let summary = if line.starts_with("HaloChunkExec:") {
+            let core = field_val(line, "core_rows=").unwrap_or("?");
+            let pk = if line.contains("parallel_keyed=true") {
+                ", parallel_keyed"
+            } else {
+                ""
+            };
+            Some(format!("HaloChunk(core={core}{pk})"))
+        } else if line.starts_with("HaloFinalizeExec:") {
+            let ren = field_val(line, "renumber_match_number=").unwrap_or("?");
+            let pk = if line.contains("parallel_keyed=true") {
+                ", parallel_keyed"
+            } else {
+                ""
+            };
+            Some(format!("HaloFinalize(renumber={ren}{pk})"))
+        } else if line.starts_with("MatchRecognizePatternExec:") {
+            let mut tags = Vec::new();
+            if line.contains("static_input=PackedComparisons") {
+                tags.push("PackedComparisons".to_string());
+            }
+            if let Some(fetch) = field_val(line, "fetch=") {
+                tags.push(format!("fetch={fetch}"));
+            }
+            Some(if tags.is_empty() {
+                "Matcher".into()
+            } else {
+                format!("Matcher({})", tags.join(", "))
+            })
+        } else if line.starts_with("RepartitionExec:") {
+            let part = line
+                .split_once("partitioning=")
+                .map(|(_, r)| r.split(", input_partitions=").next().unwrap_or(r))
+                .unwrap_or("?");
+            let ins = field_val(line, "input_partitions=").unwrap_or("?");
+            let po = if line.contains("preserve_order=true") {
+                ", preserve_order"
+            } else {
+                ""
+            };
+            Some(format!(
+                "Repartition({}, in={ins}{po})",
+                strip_col_indices(part)
+            ))
+        } else if line.starts_with("AggregateExec:") {
+            Some(format!("Agg({})", field_val(line, "mode=").unwrap_or("?")))
+        } else if line.starts_with("HashGroupedOrderExec:") {
+            Some(format!(
+                "HGO(emit={})",
+                field_val(line, "emit=").unwrap_or("?")
+            ))
+        } else if line.starts_with("BoundedWindowAggExec:") {
+            Some("BoundedWindow".into())
+        } else if line.starts_with("SortExec:") {
+            Some("Sort".into())
+        } else if line.starts_with("CoalescePartitionsExec:") {
+            Some("Coalesce".into())
+        } else if line.starts_with("EmptyExec") {
+            Some("Empty".into())
+        } else {
+            None
+        };
+        if let Some(s) = summary {
+            nodes.push(s);
+        }
+    }
+    nodes.join(" -> ")
+}
+
+#[cfg(feature = "sql")]
+fn k_ts_val_schema() -> datafusion::arrow::datatypes::SchemaRef {
+    use datafusion::arrow::datatypes::{Field, Schema};
+    Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]))
+}
+
+#[cfg(feature = "sql")]
+fn k_ts_val_batch(
+    rows: impl IntoIterator<Item = (i64, i64, i64)>,
+) -> Result<datafusion::arrow::record_batch::RecordBatch> {
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::arrow::record_batch::RecordBatch;
+    let (mut ks, mut tss, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+    for (k, ts, val) in rows {
+        ks.push(k);
+        tss.push(ts);
+        vals.push(val);
+    }
+    Ok(RecordBatch::try_new(
+        k_ts_val_schema(),
+        vec![
+            Arc::new(Int64Array::from(ks)) as ArrayRef,
+            Arc::new(Int64Array::from(tss)) as ArrayRef,
+            Arc::new(Int64Array::from(vals)) as ArrayRef,
+        ],
+    )?)
+}
+
+#[cfg(feature = "sql")]
+fn stats_halo_ctx(
+    partitions: Vec<Vec<datafusion::arrow::record_batch::RecordBatch>>,
+    sort_order: Vec<datafusion::logical_expr::SortExpr>,
+    total_rows: usize,
+    distinct_k: Option<usize>,
+    target_partitions: usize,
+    batch_size: usize,
+    configure: impl FnOnce(&mut MatchRecognizeConfig),
+) -> Result<SessionContext> {
+    use datafusion::common::Statistics;
+    use datafusion::common::stats::{ColumnStatistics, Precision};
+    use datafusion::datasource::MemTable;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::physical_plan::operator_statistics::{
+        ClosureStatisticsProvider, StatisticsRegistry, StatisticsResult,
+    };
+    use datafusion::prelude::SessionConfig;
+
+    let provider = ClosureStatisticsProvider::with_matches(
+        |plan| plan.children().is_empty() && plan.schema().index_of("ts").is_ok(),
+        move |plan, _| {
+            let mut stats = Statistics::new_unknown(plan.schema().as_ref());
+            stats.num_rows = Precision::Exact(total_rows);
+            if let (Some(ndv), Ok(idx)) = (distinct_k, plan.schema().index_of("k")) {
+                stats.column_statistics[idx] = ColumnStatistics::new_unknown()
+                    .with_null_count(Precision::Exact(0))
+                    .with_distinct_count(Precision::Exact(ndv));
+            }
+            Ok(StatisticsResult::Computed(stats.into()))
+        },
+    );
+    let mut registry = StatisticsRegistry::new();
+    registry.register(Arc::new(provider));
+    let mut cfg = SessionConfig::new()
+        .with_target_partitions(target_partitions)
+        .with_batch_size(batch_size);
+    let mut mr = MatchRecognizeConfig::default();
+    configure(&mut mr);
+    cfg.options_mut().extensions.insert(mr);
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(cfg)
+            .with_statistics_registry(registry),
+    )?;
+    let mut table = MemTable::try_new(k_ts_val_schema(), partitions)?;
+    if !sort_order.is_empty() {
+        table = table.with_sort_order(vec![sort_order]);
+    }
+    ctx.register_table("t", Arc::new(table))?;
+    Ok(ctx)
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn limit_bounds_skip_halo_when_within_core_rows() -> Result<()> {
+    let batch = k_ts_val_batch((1..=2_i64).flat_map(|k| {
+        (1..=512_i64).map(move |ts| (k, ts, if ts % 2 == 1 { 5 } else { 25 }))
+    }))?;
+    let sort = vec![col("k").sort(true, false), col("ts").sort(true, false)];
+    let ctx = stats_halo_ctx(vec![vec![batch]], sort, 1024, Some(2), 4, 32, |mr| {
+        mr.scheduler.parallel_no_partition_min_rows_per_task = 64
+    })?;
+
+    let limit_base = "SELECT k, mn, first_ts FROM t MATCH_RECOGNIZE (
+                          PARTITION BY k ORDER BY ts
+                          MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts
+                          ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+                      )";
+    let mut transcript = Vec::new();
+    for (scenario, suffix) in [
+        (
+            "small LIMIT skips Halo (LIMIT 5 OFFSET 3)",
+            "LIMIT 5 OFFSET 3",
+        ),
+        ("large LIMIT keeps Halo (LIMIT 200)", "LIMIT 200"),
+        (
+            "ordered LIMIT keeps Halo (ORDER BY first_ts DESC LIMIT 5)",
+            "ORDER BY first_ts DESC LIMIT 5",
+        ),
+        (
+            "zero-row LIMIT skips Halo (LIMIT 0 OFFSET 100000)",
+            "LIMIT 0 OFFSET 100000",
+        ),
+    ] {
+        let plan = ctx
+            .sql(&format!("{limit_base} {suffix}"))
+            .await?
+            .create_physical_plan()
+            .await?;
+        transcript.push(format!(
+            "{scenario} => {}",
+            plan_route_summary(plan.as_ref())
+        ));
+    }
+    assert_eq!(
+        transcript.join("\n"),
+        "\
+small LIMIT skips Halo (LIMIT 5 OFFSET 3) => Coalesce -> Matcher(PackedComparisons, fetch=8) -> Repartition(Hash([k], 4), in=1)
+large LIMIT keeps Halo (LIMIT 200) => HaloFinalize(renumber=true) -> Matcher(PackedComparisons) -> Repartition(Hash([__mr_halo_group_id, __mr_halo_chunk_id], 4), in=1) -> HaloChunk(core=64)
+ordered LIMIT keeps Halo (ORDER BY first_ts DESC LIMIT 5) => Sort -> HaloFinalize(renumber=true) -> Matcher(PackedComparisons) -> Repartition(Hash([__mr_halo_group_id, __mr_halo_chunk_id], 4), in=1) -> HaloChunk(core=64)
+zero-row LIMIT skips Halo (LIMIT 0 OFFSET 100000) => Empty"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_order()
+-> Result<()> {
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::stats::Precision;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::datasource::MemTable;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::prelude::SessionConfig;
+
+    // 16 batches * 32 rows = 512 rows in 1 partition so early LIMIT stop visibly bounds input_rows.
+    let mut seq = 1_i64;
+    let batches: Vec<_> = (0..16_i64)
+        .map(|b| {
+            k_ts_val_batch((0..32_i64).map(|i| {
+                let ts = seq;
+                seq += 1;
+                ((b % 4) + 1, ts, if i % 2 == 0 { 5 } else { 25 })
+            }))
+        })
+        .collect::<Result<_>>()?;
+
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(
+                SessionConfig::new()
+                    .with_target_partitions(1)
+                    .with_batch_size(32),
+            ),
+    )?;
+    ctx.register_table(
+        "ordered_t",
+        Arc::new(
+            MemTable::try_new(k_ts_val_schema(), vec![batches.clone()])?
+                .with_sort_order(vec![vec![col("ts").sort(true, false)]]),
+        ),
+    )?;
+    ctx.register_table(
+        "unordered_t",
+        Arc::new(MemTable::try_new(k_ts_val_schema(), vec![batches])?),
+    )?;
+
+    let find_matcher = |plan: &Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+        let mut found = None;
+        plan.apply(|node| {
+            if node.downcast_ref::<MatchRecognizePatternExec>().is_some() {
+                found = Some(Arc::clone(node));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(found.expect("expected MatchRecognizePatternExec"))
+    };
+
+    // 1. LIMIT 3 stops early (input_rows <= 128 << 512) and clamps statistics <= 3.
+    let limit_plan = ctx
+        .sql(
+            "SELECT mn, last_val FROM ordered_t MATCH_RECOGNIZE (
+                 ORDER BY ts MEASURES MATCH_NUMBER() AS mn, LAST(val) AS last_val
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) LIMIT 3",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert!(plan_display(limit_plan.as_ref()).contains(", fetch=3"));
+    let matcher = find_matcher(&limit_plan)?;
+    assert_eq!(matcher.fetch(), Some(3));
+    assert!(
+        input_statistics(matcher.as_ref(), &ctx.state())
+            .unwrap()
+            .num_rows
+            .get_value()
+            .is_some_and(|&n| n <= 3)
+    );
+    let out = datafusion::physical_plan::collect(Arc::clone(&limit_plan), ctx.task_ctx())
+        .await?;
+    assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    let metrics = matcher.metrics().unwrap();
+    assert_eq!(metrics.output_rows(), Some(3));
+    let input_rows = metrics
+        .sum_by_name("input_rows")
+        .map(|v| v.as_usize())
+        .unwrap_or(0);
+    assert!(
+        (1..=128).contains(&input_rows),
+        "expected early stop, got input_rows={input_rows}"
+    );
+
+    // 2. with_fetch(Some(0)) emits 0 rows without polling input and clears stats.
+    let zero = matcher.with_fetch(Some(0)).unwrap();
+    assert!(plan_display(zero.as_ref()).contains(", fetch=0"));
+    let zero_stats = input_statistics(zero.as_ref(), &ctx.state()).unwrap();
+    assert_eq!(zero_stats.num_rows, Precision::Exact(0));
+    assert_eq!(zero_stats.total_byte_size, Precision::Exact(0));
+    assert!(zero_stats.column_statistics.iter().all(|c| {
+        c.null_count == Precision::Exact(0)
+            && c.distinct_count == Precision::Exact(0)
+            && c.min_value == Precision::Absent
+            && c.max_value == Precision::Absent
+    }));
+    let zout =
+        datafusion::physical_plan::collect(Arc::clone(&zero), ctx.task_ctx()).await?;
+    assert_eq!(zout.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    assert_eq!(
+        zero.metrics()
+            .and_then(|m| m.sum_by_name("input_rows"))
+            .map(|v| v.as_usize())
+            .unwrap_or(0),
+        0
+    );
+
+    // 3. LIMIT 5 OFFSET 3 pushes fetch=8 and emits rows 4..=8.
+    let offset_plan = ctx
+        .sql(
+            "SELECT mn FROM ordered_t MATCH_RECOGNIZE (
+                 ORDER BY ts MEASURES MATCH_NUMBER() AS mn
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) LIMIT 5 OFFSET 3",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert_eq!(find_matcher(&offset_plan)?.fetch(), Some(8));
+    let ob = datafusion::arrow::compute::concat_batches(
+        &offset_plan.schema(),
+        &datafusion::physical_plan::collect(Arc::clone(&offset_plan), ctx.task_ctx())
+            .await?,
+    )?;
+    assert_int64_columns(
+        &ob,
+        &[("mn", &[Some(4), Some(5), Some(6), Some(7), Some(8)])],
+    );
+
+    // 4. Keyed 1-partition LIMIT 5 keeps HashGroupedOrderExec at emit=partition_key_order
+    // and stays 1 partition when re-optimized under target_partitions=4.
+    let keyed_plan = ctx
+        .sql(
+            "SELECT k, mn FROM unordered_t MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts MEASURES MATCH_NUMBER() AS mn
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) LIMIT 5",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let keyed_str = plan_display(keyed_plan.as_ref());
+    assert!(
+        keyed_str.contains("HashGroupedOrderExec:")
+            && keyed_str.contains("emit=partition_key_order")
+            && keyed_str.contains(", fetch=5"),
+        "{keyed_str}"
+    );
+    let kb = datafusion::arrow::compute::concat_batches(
+        &keyed_plan.schema(),
+        &datafusion::physical_plan::collect(Arc::clone(&keyed_plan), ctx.task_ctx())
+            .await?,
+    )?;
+    assert_int64_columns(
+        &kb,
+        &[
+            ("k", &[Some(1); 5]),
+            ("mn", &[Some(1), Some(2), Some(3), Some(4), Some(5)]),
+        ],
+    );
+    let reopt_ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(4)),
+    )?;
+    let reopt = DefaultPhysicalPlanner::default().optimize_physical_plan(
+        keyed_plan,
+        &reopt_ctx.state(),
+        |_, _| {},
+    )?;
+    assert_eq!(reopt.output_partitioning().partition_count(), 1);
+    assert_eq!(
+        datafusion::physical_plan::collect(reopt, reopt_ctx.task_ctx())
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        5
+    );
+
+    // 5. Multi-partition fetch stats: whole=Inexact(fetch*4), per-partition=Inexact(fetch), fetch=0=Exact(0).
+    let multi_ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(4)),
+    )?;
+    let multi_parts: Vec<_> = (0..4_i64)
+        .map(|p| {
+            Ok(vec![k_ts_val_batch(
+                (1..=32_i64).map(|ts| (p + 1, ts, if ts % 2 == 1 { 5 } else { 25 })),
+            )?])
+        })
+        .collect::<Result<_>>()?;
+    multi_ctx.register_table(
+        "multi_t",
+        Arc::new(MemTable::try_new(k_ts_val_schema(), multi_parts)?),
+    )?;
+    let multi_plan = multi_ctx
+        .sql(
+            "SELECT k, mn FROM multi_t MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts MEASURES MATCH_NUMBER() AS mn
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) LIMIT 5",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert!(plan_display(multi_plan.as_ref()).contains("emit=unordered"));
+    let mm = find_matcher(&multi_plan)?;
+    assert_eq!(
+        (mm.output_partitioning().partition_count(), mm.fetch()),
+        (4, Some(5))
+    );
+    let sctx = StatisticsContext::new();
+    assert_eq!(
+        sctx.compute(mm.as_ref(), &StatisticsArgs::new())?.num_rows,
+        Precision::Inexact(20)
+    );
+    assert_eq!(
+        sctx.compute(mm.as_ref(), &StatisticsArgs::new().with_partition(Some(0)))?
+            .num_rows,
+        Precision::Inexact(5)
+    );
+    let zm = mm.with_fetch(Some(0)).unwrap();
+    assert_eq!(
+        sctx.compute(zm.as_ref(), &StatisticsArgs::new())?.num_rows,
+        Precision::Exact(0)
+    );
+    assert_eq!(
+        datafusion::physical_plan::collect(Arc::clone(&zm), multi_ctx.task_ctx())
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        0
+    );
+    assert_eq!(zm.metrics().unwrap().output_rows(), Some(0));
+
+    // 6. Absorbed LIMIT on a streaming (unbounded) input upgrades boundedness to Bounded
+    // so pipeline-breaking outer aggregates/sorts plan and execute cleanly, while
+    // with_fetch(None) restores Unbounded.
+    #[derive(Debug)]
+    struct InfiniteMatches {
+        schema: datafusion::arrow::datatypes::SchemaRef,
+        batch: RecordBatch,
+    }
+    impl datafusion::physical_plan::streaming::PartitionStream for InfiniteMatches {
+        fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef {
+            &self.schema
+        }
+        fn execute(
+            &self,
+            _ctx: Arc<datafusion::execution::TaskContext>,
+        ) -> datafusion::physical_plan::SendableRecordBatchStream {
+            use futures::StreamExt;
+            let batch = self.batch.clone();
+            Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                    Arc::clone(&self.schema),
+                    futures::stream::once(async move { Ok(batch) })
+                        .chain(futures::stream::pending()),
+                ),
+            )
+        }
+    }
+    let stream_batch =
+        k_ts_val_batch((1..=32_i64).map(|ts| (1, ts, if ts % 2 == 1 { 5 } else { 25 })))?;
+    let stream_table = datafusion::catalog::streaming::StreamingTable::try_new(
+        k_ts_val_schema(),
+        vec![Arc::new(InfiniteMatches {
+            schema: k_ts_val_schema(),
+            batch: stream_batch,
+        })],
+    )?
+    .with_infinite_table(true)
+    .with_sort_order(vec![col("ts").sort(true, false)]);
+    ctx.register_table("stream_t", Arc::new(stream_table))?;
+    let stream_agg_plan = ctx
+        .sql(
+            "SELECT COUNT(*) AS n FROM (
+                 SELECT mn FROM stream_t MATCH_RECOGNIZE (
+                     ORDER BY ts MEASURES MATCH_NUMBER() AS mn
+                     ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+                 ) LIMIT 5
+             )",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let stream_matcher = find_matcher(&stream_agg_plan)?;
+    assert_eq!(stream_matcher.fetch(), Some(5));
+    assert_eq!(stream_matcher.boundedness(), Boundedness::Bounded);
+    assert!(matches!(
+        stream_matcher.with_fetch(None).unwrap().boundedness(),
+        Boundedness::Unbounded { .. }
+    ));
+    let stream_out = datafusion::arrow::compute::concat_batches(
+        &stream_agg_plan.schema(),
+        &datafusion::physical_plan::collect(stream_agg_plan, ctx.task_ctx()).await?,
+    )?;
+    assert_int64_columns(&stream_out, &[("n", &[Some(5)])]);
+
+    // 7. OOB partition execute rejection on fetch == Some(0) (both 1p and 4p plans).
+    assert!(
+        zero.execute(1, ctx.task_ctx()).is_err(),
+        "1p fetch=0 must reject OOB partition 1"
+    );
+    assert!(
+        zm.execute(4, multi_ctx.task_ctx()).is_err(),
+        "4p fetch=0 must reject OOB partition 4"
+    );
+
+    // 8. Chained with_fetch(Some(0)).with_fetch(Some(1)) on an unbounded matcher
+    //    with `requires_infinite_memory: true` (PATTERN (A B+)) must NOT retain
+    //    stale Boundedness::Bounded.
+    let bounded_plus_plan = ctx
+        .sql(
+            "SELECT mn FROM ordered_t MATCH_RECOGNIZE (
+                 ORDER BY ts MEASURES MATCH_NUMBER() AS mn
+                 ONE ROW PER MATCH PATTERN (A B+) DEFINE A AS val < 10, B AS val >= 20
+             )",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let bounded_plus_matcher = find_matcher(&bounded_plus_plan)?;
+    let child_schema = bounded_plus_matcher.children()[0].schema();
+    let empty_stream_batch = RecordBatch::new_empty(Arc::clone(&child_schema));
+    let streaming_child: Arc<dyn ExecutionPlan> = Arc::new(
+        datafusion::physical_plan::streaming::StreamingTableExec::try_new(
+            Arc::clone(&child_schema),
+            vec![Arc::new(InfiniteMatches {
+                schema: child_schema,
+                batch: empty_stream_batch,
+            })],
+            None,
+            None,
+            true,
+            None,
+        )?,
+    );
+    let inf_matcher = bounded_plus_matcher.replace_children(
+        vec![streaming_child],
+        datafusion::physical_plan::execution_plan::ReplaceChildrenOptions::new(
+            datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute,
+        ),
+    )?;
+    assert_eq!(
+        inf_matcher.boundedness(),
+        Boundedness::Unbounded {
+            requires_infinite_memory: true
+        }
+    );
+    let inf_zero = inf_matcher.with_fetch(Some(0)).unwrap();
+    assert_eq!(inf_zero.boundedness(), Boundedness::Bounded);
+    let inf_one = inf_zero.with_fetch(Some(1)).unwrap();
+    assert_eq!(
+        inf_one.boundedness(),
+        Boundedness::Unbounded {
+            requires_infinite_memory: true
+        }
+    );
+
+    // 9. Absorbed 1-partition keyed LIMIT 1 must stay SinglePartition when
+    //    EnsureRequirements re-runs with target_partitions = 4 (no limit multiplication).
+    let tp1_cfg = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_batch_size(2);
+    let tp1_ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(tp1_cfg),
+    )?;
+    let keyed_batch = k_ts_val_batch(
+        (1..=8_i64).flat_map(|k| [(k, 1, 5), (k, 2, 25), (k, 3, 5), (k, 4, 25)]),
+    )?;
+    tp1_ctx.register_table(
+        "keyed_tp1",
+        Arc::new(MemTable::try_new(
+            k_ts_val_schema(),
+            vec![vec![keyed_batch]],
+        )?),
+    )?;
+    let lim1_plan = tp1_ctx
+        .sql(
+            "SELECT k, mn FROM keyed_tp1 MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts MEASURES MATCH_NUMBER() AS mn
+                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+             ) LIMIT 1",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let lim1_matcher = find_matcher(&lim1_plan)?;
+    assert_eq!(lim1_matcher.fetch(), Some(1));
+    assert_eq!(lim1_matcher.output_partitioning().partition_count(), 1);
+    let mut cfg4 = tp1_ctx.state().config_options().as_ref().clone();
+    cfg4.execution.target_partitions = 4;
+    let reopt = datafusion::physical_optimizer::PhysicalOptimizerRule::optimize(
+        &datafusion::physical_optimizer::ensure_requirements::EnsureRequirements::new(),
+        Arc::clone(&lim1_plan),
+        &cfg4,
+    )?;
+    datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity(
+        &reopt,
+        &cfg4.optimizer,
+    )?;
+    let reopt_matcher = find_matcher(&reopt)?;
+    assert_eq!(
+        reopt_matcher.output_partitioning().partition_count(),
+        1,
+        "1p absorbed LIMIT 1 fanned out under EnsureRequirements(tp=4):\n{}",
+        plan_display(reopt.as_ref())
+    );
+    let reopt_rows: usize = datafusion::physical_plan::collect(reopt, tp1_ctx.task_ctx())
+        .await?
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(reopt_rows, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn attach_limit_bounds_preserves_grouped_output_plan() -> Result<()> {
+    use crate::core::MatchSummaryField;
+    use crate::planning::logical::{
+        LogicalMatchOutput, LogicalMatchProgramInput, LogicalSelectedMatchSummary,
+        LogicalSymbolInput, MatchRecognize,
+    };
+    use datafusion::functions_aggregate::sum::sum_udaf;
+    use datafusion::logical_expr::expr::AggregateFunction;
+    use datafusion::prelude::SessionConfig;
+
+    let base_input = LogicalPlanBuilder::values(
+        [(1_i64, 10_i64), (2, 20), (3, 30), (4, 40)]
+            .map(|(s, v)| vec![lit(s), lit(v)])
+            .into(),
+    )?
+    .project(vec![
+        col("column1").alias("seq"),
+        col("column2").alias("val"),
+    ])?
+    .build()?;
+    let matcher_input = LogicalPlanBuilder::from(base_input)
+        .project(vec![
+            col("seq"),
+            col("val"),
+            lit(true).alias("__mr_symbol_a"),
+        ])?
+        .build()?;
+    let visible = MatchRecognizeOutputSpec::new(
+        vec![0],
+        vec![MatchMetadataColumn::MatchNumber],
+        vec![],
+    );
+    let private = MatchRecognizeOutputSpec::new(
+        vec![1],
+        vec![MatchMetadataColumn::Classifier],
+        vec![],
+    );
+    let agg = AggregateFunction::new_udf(
+        sum_udaf(),
+        vec![col("val") + lit(1_i64)],
+        false,
+        Some(Box::new(is_matched_expr())),
+        vec![],
+        None,
+    );
+    let (_, field) = Expr::AggregateFunction(agg.clone())
+        .to_field(private.build_df_schema(matcher_input.schema())?.as_ref())?;
+    let summary = LogicalSelectedMatchSummary::new(MatchSummaryField::new(0, field), agg);
+    let a = Pattern::Symbol(Symbol::Named("A".into()));
+    let matcher = MatchRecognize::try_new(
+        matcher_input,
+        LogicalMatchProgramInput {
+            partition_by: vec![],
+            order_by: vec![col("seq").sort(true, false)],
+            after_skip: AfterMatchSkip::PastLastRow,
+            pattern: Pattern::Concat(vec![a.clone(), a]),
+            symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
+            match_aware: None,
+            output: LogicalMatchOutput::selected_summaries(
+                visible,
+                private,
+                vec![summary],
+            ),
+            symbol_relationships: SymbolRelationships::default(),
+        },
+    )?;
+    assert!(matcher.grouped_output_plan()?.is_some());
+
+    let limited = LogicalPlanBuilder::from(logical_extension(matcher))
+        .limit(0, Some(1))?
+        .build()?;
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    let physical = MatchRecognizeQueryPlanner::new()
+        .create_physical_plan(&limited, &ctx.state())
+        .await?;
+    let total_rows: usize = datafusion::physical_plan::collect(physical, ctx.task_ctx())
+        .await?
+        .iter()
+        .map(|b| b.num_rows())
+        .sum();
+    assert_eq!(total_rows, 1);
+    Ok(())
+}

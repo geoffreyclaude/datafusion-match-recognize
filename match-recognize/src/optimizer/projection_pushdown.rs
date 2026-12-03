@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use datafusion::common::Result;
 use datafusion::common::tree_node::Transformed;
-use datafusion::logical_expr::{Extension, LogicalPlan, Projection};
+use datafusion::logical_expr::{Extension, Limit, LogicalPlan, Projection};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 
 use crate::planning::logical::MatchRecognize;
@@ -57,14 +57,22 @@ impl OptimizerRule for MatchRecognizeProjectionPushdown {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        // Only handle a Projection directly above MatchRecognize. At this point,
-        // DataFusion has collected the ancestors' column requirements in that
-        // projection.
+        // Handle a Projection directly above MatchRecognize, or separated only
+        // by transparent Limit nodes (which DataFusion's `PushDownLimit` pushes
+        // beneath Projection). At this point DataFusion has collected the
+        // ancestors' column requirements in that projection, and Limit preserves
+        // the exact child schema without referencing any input columns.
         //
         // Other operator arrangements, such as WindowAggr -> MR or Aggregate ->
         // MR, may still have ancestors that need additional columns.
         if let LogicalPlan::Projection(proj) = &plan {
-            let LogicalPlan::Extension(ext) = proj.input.as_ref() else {
+            let mut limits = Vec::new();
+            let mut cursor = proj.input.as_ref();
+            while let LogicalPlan::Limit(limit) = cursor {
+                limits.push(limit);
+                cursor = limit.input.as_ref();
+            }
+            let LogicalPlan::Extension(ext) = cursor else {
                 return Ok(Transformed::no(plan));
             };
             let Some(mr) = ext.node.as_any().downcast_ref::<MatchRecognize>() else {
@@ -75,7 +83,7 @@ impl OptimizerRule for MatchRecognizeProjectionPushdown {
                 event = "projection_pushdown";
                 "optimizing Projection over semantic MATCH_RECOGNIZE node"
             );
-            return optimize_projection_over_match_recognize(proj, mr);
+            return optimize_projection_over_match_recognize(proj, &limits, mr);
         }
 
         Ok(Transformed::no(plan))
@@ -85,13 +93,16 @@ impl OptimizerRule for MatchRecognizeProjectionPushdown {
 /// Push a projection's unused columns into `MatchRecognize` output.
 ///
 /// DataFusion's `OptimizeProjections` rule may add a projection above
-/// `MatchRecognize` to remove unused columns. This function applies the same
-/// selection directly to the validated output description.
+/// `MatchRecognize` to remove unused columns, and `PushDownLimit` may place
+/// `Limit` nodes between them. This function applies the same selection
+/// directly to the validated output description while preserving intervening
+/// `Limit` nodes intact.
 ///
 /// The outer projection still owns expression evaluation and output order
 /// after unused matcher fields are removed.
 fn optimize_projection_over_match_recognize(
     proj: &Projection,
+    limits: &[&Limit],
     match_recognize: &MatchRecognize,
 ) -> Result<Transformed<LogicalPlan>> {
     let Some(optimized_output) =
@@ -102,11 +113,18 @@ fn optimize_projection_over_match_recognize(
 
     let optimized_mr = match_recognize.rebuild_with_output(optimized_output)?;
 
+    let mut child = Arc::new(LogicalPlan::Extension(Extension {
+        node: Arc::new(optimized_mr),
+    }));
+    for &limit in limits.iter().rev() {
+        let mut rebuilt = limit.clone();
+        rebuilt.input = child;
+        child = Arc::new(LogicalPlan::Limit(rebuilt));
+    }
+
     let optimized_plan = LogicalPlan::Projection(Projection::try_new_with_schema(
         proj.expr.clone(),
-        Arc::new(LogicalPlan::Extension(Extension {
-            node: Arc::new(optimized_mr),
-        })),
+        child,
         Arc::clone(&proj.schema),
     )?);
 
@@ -237,7 +255,8 @@ mod tests {
         let LogicalPlan::Projection(projection) = plan else {
             unreachable!()
         };
-        let optimized = optimize_projection_over_match_recognize(&projection, &mr)?.data;
+        let optimized =
+            optimize_projection_over_match_recognize(&projection, &[], &mr)?.data;
         let LogicalPlan::Projection(projection) = optimized else {
             unreachable!()
         };
@@ -266,6 +285,45 @@ mod tests {
             optimized.program().symbols()[0].predicate().mode(),
             SymbolEvalMode::Hybrid
         );
+        Ok(())
+    }
+
+    #[test]
+    fn projection_pushdown_looks_through_limit_nodes() -> Result<()> {
+        use datafusion::optimizer::{OptimizerContext, OptimizerRule};
+
+        use super::MatchRecognizeProjectionPushdown;
+
+        let input = LogicalPlanBuilder::empty(false)
+            .project(vec![lit(true).alias(crate::core::symbol_col_name("A"))])?
+            .build()?;
+        let mr = match_recognize_with_symbols(
+            input,
+            vec![LogicalSymbolInput::static_("A", lit(true))],
+        )?;
+        assert_eq!(mr.schema().fields().len(), 2);
+        // Simulate `PushDownLimit` rewriting `Limit -> Projection -> MR` into
+        // `Projection -> Limit -> MR`.
+        let plan = LogicalPlanBuilder::from(LogicalPlan::Extension(Extension {
+            node: Arc::new(mr),
+        }))
+        .limit(1, Some(5))?
+        .project(vec![col("__mr_match_number")])?
+        .build()?;
+        let optimized = MatchRecognizeProjectionPushdown::new()
+            .rewrite(plan, &OptimizerContext::new())?;
+        assert!(optimized.transformed);
+        let LogicalPlan::Projection(proj) = optimized.data else {
+            panic!("expected projection plan");
+        };
+        let LogicalPlan::Limit(limit) = proj.input.as_ref() else {
+            panic!("expected intervening Limit node to remain intact");
+        };
+        let LogicalPlan::Extension(ext) = limit.input.as_ref() else {
+            panic!("expected MatchRecognize under Limit");
+        };
+        assert_eq!(ext.node.schema().fields().len(), 1);
+        assert_eq!(limit.input.schema().fields().len(), 1);
         Ok(())
     }
 
@@ -327,7 +385,7 @@ mod tests {
         let LogicalPlan::Projection(proj) = plan else {
             panic!("expected projection plan");
         };
-        let transformed = optimize_projection_over_match_recognize(&proj, mr)?;
+        let transformed = optimize_projection_over_match_recognize(&proj, &[], mr)?;
 
         let LogicalPlan::Projection(optimized_proj) = transformed.data else {
             panic!("expected optimized projection");

@@ -113,7 +113,9 @@ only its owning core can start a match there.
 
 The default and override are defined by
 `match_recognize.scheduler.parallel_no_partition_min_rows_per_task` in
-[`config.rs`](../../match-recognize/src/config.rs). Chunk extent and
+[`config.rs`](../../match-recognize/src/config.rs). Queries with a direct
+`LIMIT` whose `skip + fetch` fits within `core_rows` skip Halo so pushed-down
+`fetch` can terminate ordinary streaming matching early. Chunk extent and
 ownership checks are implemented by
 [`HaloChunkExec`](../../match-recognize/src/execution/physical/halo.rs).
 

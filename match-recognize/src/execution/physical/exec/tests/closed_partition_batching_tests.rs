@@ -221,6 +221,7 @@ fn build_stream(
             candidate_start_core_rows: None,
             output_batch_size: None,
             flush_threshold: threshold,
+            fetch: None,
             config: Default::default(),
             metrics_set: ExecutionPlanMetricsSet::new(),
             task_context: Arc::new(datafusion::execution::TaskContext::default()),

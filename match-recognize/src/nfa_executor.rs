@@ -46,6 +46,7 @@ pub(crate) struct ExecutePatternInput {
     /// Optional producer-local output batch target.
     pub(crate) output_batch_size: Option<NonZeroUsize>,
     pub(crate) flush_threshold: usize,
+    pub(crate) fetch: Option<usize>,
     pub(crate) config: MatchRecognizeConfig,
     pub(crate) metrics_set: ExecutionPlanMetricsSet,
     pub(crate) task_context: Arc<TaskContext>,
@@ -80,6 +81,7 @@ impl ExecutePatternInput {
 pub(crate) fn execute_pattern(
     input: ExecutePatternInput,
 ) -> Result<SendableRecordBatchStream> {
+    let fetch = input.fetch;
     let duration = input.config.limits.active_slice_duration()?;
     let control = SliceControl::default();
     {
@@ -113,8 +115,11 @@ pub(crate) fn execute_pattern(
                 control,
                 governor,
             )
+            .with_fetch(fetch)
             .scheduled(duration));
         }
     }
-    Ok(match_aware_stream(input, control)?.scheduled(duration))
+    Ok(match_aware_stream(input, control)?
+        .with_fetch(fetch)
+        .scheduled(duration))
 }

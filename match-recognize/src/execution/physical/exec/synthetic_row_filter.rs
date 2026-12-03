@@ -56,6 +56,7 @@ pub fn try_absorb_synthetic_row_filter(
         || output.stream().emits_navigation_buffer_rows()
         || !output.classifier_bitset_symbol_ids().is_empty()
         || matcher.candidate_start_core_rows.is_some()
+        || matcher.fetch.is_some()
     {
         return Ok(None);
     }

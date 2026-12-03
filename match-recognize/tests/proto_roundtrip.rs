@@ -1548,3 +1548,202 @@ async fn filtered_window_reversed_order_and_ignore_nulls_round_trip() -> Result<
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn fetch_pushdown_round_trip() -> Result<()> {
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+
+    let ctx = build_sql_ctx(MatchRecognizeConfig::default(), 1)?;
+    let worker = build_worker_task_ctx(MatchRecognizeConfig::default(), 1)?;
+    register_tables(&ctx, 40)?;
+
+    let base = "SELECT mn, first_ts, last_val FROM sorted_series MATCH_RECOGNIZE (
+                    ORDER BY ts MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts, LAST(val) AS last_val
+                    ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+                )";
+    assert_sql_round_trip(
+        &ctx,
+        &worker,
+        &format!("{base} LIMIT 5"),
+        &["MatchRecognizePatternExec", ", fetch=5"],
+        false,
+    )
+    .await?;
+
+    // Exercise fetch=0 directly (SQL `LIMIT 0` folds to EmptyExec before physical planning).
+    let mut found = false;
+    let fetch0 = ctx
+        .sql(base)
+        .await?
+        .create_physical_plan()
+        .await?
+        .transform_up(|node| {
+            if node.name() == "MatchRecognizePatternExec" {
+                found = true;
+                return Ok(Transformed::yes(node.with_fetch(Some(0)).unwrap()));
+            }
+            Ok(Transformed::no(node))
+        })?
+        .data;
+    assert!(
+        found
+            && displayable(fetch0.as_ref())
+                .indent(true)
+                .to_string()
+                .contains(", fetch=0")
+    );
+    for converter in [
+        &DefaultPhysicalProtoConverter {} as &dyn PhysicalProtoConverterExtension,
+        &DeduplicatingProtoConverter {},
+    ] {
+        let decoded = round_trip_with(Arc::clone(&fetch0), worker.as_ref(), converter)?;
+        assert!(
+            displayable(decoded.as_ref())
+                .indent(true)
+                .to_string()
+                .contains(", fetch=0")
+        );
+        let rows: usize = collect(decoded, Arc::clone(&worker))
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, 0);
+    }
+
+    // Verify a valid 1-partition keyed `MatchRecognizePatternExec` with `fetch = Some(...)`
+    // and `single_partition_fetch = false` (e.g. a 1-partition worker stage under an outer
+    // `GlobalLimitExec` / `NetworkCoalesceExec(fetch)`) preserves `KeyPartitioned` across
+    // proto round-trip instead of mutating to `SinglePartition`.
+    let ctx4 = build_sql_ctx(MatchRecognizeConfig::default(), 4)?;
+    let worker4 = build_worker_task_ctx(MatchRecognizeConfig::default(), 4)?;
+    register_tables(&ctx4, 40)?;
+    let keyed_limit_sql = "SELECT k, mn, last_val FROM events MATCH_RECOGNIZE (
+                               PARTITION BY k ORDER BY ts
+                               MEASURES MATCH_NUMBER() AS mn, LAST(val) AS last_val
+                               ONE ROW PER MATCH PATTERN (A B+)
+                               DEFINE A AS val < 25, B AS val >= 25
+                           ) LIMIT 5";
+    let multi_plan = ctx4
+        .sql(keyed_limit_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let mut found_mr_subtree: Option<Arc<dyn ExecutionPlan>> = None;
+    multi_plan.apply(|node| {
+        if node.name() == "MatchRecognizePatternExec" {
+            found_mr_subtree = Some(Arc::clone(node));
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let multi_mr = found_mr_subtree.expect("expected MatchRecognizePatternExec");
+    assert_eq!(multi_mr.fetch(), Some(5));
+    assert!(multi_mr.output_partitioning().partition_count() > 1);
+    assert!(matches!(
+        multi_mr
+            .input_distribution_requirements()
+            .into_per_child()
+            .as_slice(),
+        [datafusion::physical_plan::Distribution::KeyPartitioned(_)]
+    ));
+    // Collapse any Hash RepartitionExec below `multi_mr` to 1 partition while keeping
+    // `single_partition_fetch = false` on `MatchRecognizePatternExec`.
+    let one_part_mr = multi_mr
+        .transform_up(|node| {
+            if let Some(repart) = node
+                .downcast_ref::<datafusion::physical_plan::repartition::RepartitionExec>(
+            ) && let Partitioning::Hash(keys, n) = repart.partitioning()
+                && *n > 1
+            {
+                let child = Arc::clone(repart.children()[0]);
+                let one_hash = Arc::new(
+                    datafusion::physical_plan::repartition::RepartitionExec::try_new(
+                        child,
+                        Partitioning::Hash(keys.clone(), 1),
+                    )?,
+                );
+                return Ok(Transformed::yes(one_hash));
+            }
+            Ok(Transformed::no(node))
+        })?
+        .data;
+    assert_eq!(one_part_mr.output_partitioning().partition_count(), 1);
+    assert_eq!(one_part_mr.fetch(), Some(5));
+    assert!(matches!(
+        one_part_mr
+            .input_distribution_requirements()
+            .into_per_child()
+            .as_slice(),
+        [datafusion::physical_plan::Distribution::KeyPartitioned(_)]
+    ));
+    check_plan_tree_sanity(&one_part_mr, &ConfigOptions::default().optimizer)?;
+    for (name, converter) in [
+        (
+            "Default",
+            &DefaultPhysicalProtoConverter {} as &dyn PhysicalProtoConverterExtension,
+        ),
+        ("Deduplicating", &DeduplicatingProtoConverter {}),
+    ] {
+        let decoded =
+            round_trip_with(Arc::clone(&one_part_mr), worker4.as_ref(), converter)?;
+        assert_tree_property_parity(
+            &one_part_mr,
+            &decoded,
+            &format!("{name} 1p fetch single_partition_fetch=false"),
+        );
+        assert_eq!(decoded.output_partitioning().partition_count(), 1);
+        assert_eq!(decoded.fetch(), Some(5));
+        assert!(
+            matches!(
+                decoded
+                    .input_distribution_requirements()
+                    .into_per_child()
+                    .as_slice(),
+                [datafusion::physical_plan::Distribution::KeyPartitioned(_)]
+            ),
+            "{name}: 1p MatchRecognizePatternExec with single_partition_fetch=false must preserve KeyPartitioned"
+        );
+    }
+
+    // Conversely, a 1-partition keyed matcher that absorbed a global LIMIT directly
+    // (`single_partition_fetch = true`) must preserve `SinglePartition` across round-trip.
+    let keyed_1p_limit_sql = "WITH keyed AS (SELECT 1 AS k, ts, val FROM sorted_series)
+         SELECT k, mn, first_ts FROM keyed MATCH_RECOGNIZE (
+             PARTITION BY k ORDER BY ts
+             MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts
+             ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+         ) LIMIT 5";
+    let keyed_1p_plan = ctx
+        .sql(keyed_1p_limit_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let mut keyed_1p_mr: Option<Arc<dyn ExecutionPlan>> = None;
+    keyed_1p_plan.apply(|node| {
+        if node.name() == "MatchRecognizePatternExec" {
+            keyed_1p_mr = Some(Arc::clone(node));
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let keyed_1p_mr = keyed_1p_mr.expect("expected 1p keyed MatchRecognizePatternExec");
+    assert_eq!(keyed_1p_mr.output_partitioning().partition_count(), 1);
+    assert_eq!(keyed_1p_mr.fetch(), Some(5));
+    assert!(matches!(
+        keyed_1p_mr
+            .input_distribution_requirements()
+            .into_per_child()
+            .as_slice(),
+        [datafusion::physical_plan::Distribution::SinglePartition]
+    ));
+    assert_sql_round_trip(
+        &ctx,
+        &worker,
+        keyed_1p_limit_sql,
+        &["MatchRecognizePatternExec", ", fetch=5"],
+        false,
+    )
+    .await?;
+    Ok(())
+}

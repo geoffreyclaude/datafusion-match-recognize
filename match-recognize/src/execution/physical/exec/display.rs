@@ -149,7 +149,11 @@ pub(super) fn format_exec_display(
 
     format_optional_vm_program(&exec.bound.display, f)?;
 
-    format_output(exec, f)
+    format_output(exec, f)?;
+    if let Some(fetch) = exec.fetch {
+        write!(f, ", fetch={fetch}")?;
+    }
+    Ok(())
 }
 
 fn format_runtime_shape(

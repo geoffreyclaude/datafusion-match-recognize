@@ -374,6 +374,7 @@ impl PartitionStream {
 
 pub(crate) struct MatchRecognizeStream<S> {
     driver: Option<Pin<Box<S>>>,
+    remaining_fetch: Option<usize>,
     upstream_time: Time,
     slice: SliceControl,
     schema: SchemaRef,
@@ -418,6 +419,7 @@ pub(super) fn matcher_stream(
     });
     MatchRecognizeStream {
         driver: Some(Box::pin(driver)),
+        remaining_fetch: None,
         upstream_time,
         slice,
         schema,
@@ -544,6 +546,7 @@ pub(crate) fn drain_empty_stream(
     });
     MatchRecognizeStream {
         driver: Some(Box::pin(driver)),
+        remaining_fetch: None,
         upstream_time,
         slice,
         schema: output_schema,
@@ -552,6 +555,14 @@ pub(crate) fn drain_empty_stream(
 }
 
 impl<S: Stream<Item = Result<RecordBatch>> + Send> MatchRecognizeStream<S> {
+    pub(crate) fn with_fetch(mut self, fetch: Option<usize>) -> Self {
+        self.remaining_fetch = fetch;
+        if fetch == Some(0) {
+            self.driver = None;
+        }
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn metrics_for_test(&self) -> &PatternMetrics {
         &self.metrics
@@ -572,14 +583,38 @@ impl<S: Stream<Item = Result<RecordBatch>> + Send> Stream for MatchRecognizeStre
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         let Some(driver) = &mut this.driver else {
+            this.metrics.baseline_metrics.try_done();
             return Poll::Ready(None);
         };
         let before = this.upstream_time.value();
         let start = Instant::now();
-        let result = driver.as_mut().poll_next(cx);
-        if matches!(result, Poll::Ready(None | Some(Err(_)))) {
-            this.driver = None;
-        }
+        let result = match driver.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(batch))) => {
+                if let Some(remaining) = &mut this.remaining_fetch {
+                    if batch.num_rows() >= *remaining {
+                        let batch = if batch.num_rows() > *remaining {
+                            batch.slice(0, *remaining)
+                        } else {
+                            batch
+                        };
+                        *remaining = 0;
+                        this.driver = None;
+                        Poll::Ready(Some(Ok(batch)))
+                    } else {
+                        *remaining -= batch.num_rows();
+                        Poll::Ready(Some(Ok(batch)))
+                    }
+                } else {
+                    Poll::Ready(Some(Ok(batch)))
+                }
+            }
+            other => {
+                if matches!(other, Poll::Ready(None | Some(Err(_)))) {
+                    this.driver = None;
+                }
+                other
+            }
+        };
         let baseline = &this.metrics.baseline_metrics;
         let result = baseline.record_poll(result);
         let elapsed = start.elapsed();
