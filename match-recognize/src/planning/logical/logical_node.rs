@@ -967,10 +967,14 @@ fn qualify_columns(expr: Expr, schema: &DFSchema) -> Result<Expr> {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct RawGroupKey;
 
-static RAW_GROUP_KEY: LazyLock<ScalarUDF> =
-    LazyLock::new(|| ScalarUDF::new_from_impl(RawGroupKey));
+static RAW_GROUP_KEY: LazyLock<Arc<ScalarUDF>> =
+    LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(RawGroupKey)));
 static RAW_KEY_SIGNATURE: LazyLock<Signature> =
     LazyLock::new(|| Signature::any(1, Volatility::Immutable));
+
+pub(crate) fn raw_group_key_udf() -> Arc<ScalarUDF> {
+    Arc::clone(&RAW_GROUP_KEY)
+}
 
 impl ScalarUDFImpl for RawGroupKey {
     fn name(&self) -> &str {
@@ -979,11 +983,23 @@ impl ScalarUDFImpl for RawGroupKey {
     fn signature(&self) -> &Signature {
         &RAW_KEY_SIGNATURE
     }
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        if arg_types.len() != 1 {
+            return datafusion::common::internal_err!(
+                "__mr_raw_group_key expects 1 argument, got {}",
+                arg_types.len()
+            );
+        }
         Ok(DataType::BinaryView)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let array = args.args[0].clone().into_array(args.number_rows)?;
+        let [arg] = args.args.as_slice() else {
+            return datafusion::common::internal_err!(
+                "__mr_raw_group_key expects 1 argument, got {}",
+                args.args.len()
+            );
+        };
+        let array = arg.clone().into_array(args.number_rows)?;
         let encoder = RowConverter::new(vec![SortField::new(array.data_type().clone())])?;
         let rows = encoder.convert_columns(&[array])?;
         let mut keys = BinaryViewBuilder::with_capacity(rows.num_rows());
@@ -1679,5 +1695,34 @@ mod grouped_output_tests {
             true,
         ));
         Ok(())
+    }
+
+    #[test]
+    fn raw_group_key_rejects_wrong_arity_without_panicking() {
+        use datafusion::arrow::datatypes::Field;
+        use datafusion::common::ScalarValue;
+        use datafusion::common::config::ConfigOptions;
+
+        let f64_field = Arc::new(Field::new("a", DataType::Float64, true));
+        let arg = ColumnarValue::Scalar(ScalarValue::Float64(Some(1.0)));
+        for count in [0, 2] {
+            let types = vec![DataType::Float64; count];
+            assert!(RAW_GROUP_KEY.return_type(&types).is_err());
+            assert!(
+                RAW_GROUP_KEY
+                    .invoke_with_args(ScalarFunctionArgs {
+                        args: vec![arg.clone(); count],
+                        arg_fields: vec![Arc::clone(&f64_field); count],
+                        number_rows: 1,
+                        return_field: Arc::new(Field::new(
+                            "out",
+                            DataType::BinaryView,
+                            true,
+                        )),
+                        config_options: Arc::new(ConfigOptions::default()),
+                    })
+                    .is_err()
+            );
+        }
     }
 }

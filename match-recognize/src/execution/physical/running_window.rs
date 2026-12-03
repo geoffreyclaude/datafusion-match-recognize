@@ -45,6 +45,10 @@ use datafusion::physical_expr::{
     Distribution, LexRequirement, OrderingRequirements, PhysicalExpr,
     PhysicalSortRequirement, expressions::Column, projection::ProjectionMapping,
 };
+use datafusion::physical_plan::execution_plan::CardinalityEffect;
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
@@ -100,6 +104,7 @@ pub(crate) struct StreamingMatchWindowExec {
     seq: usize,
     unmatched: bool,
     unordered_grouped: bool,
+    metrics: ExecutionPlanMetricsSet,
     cache: Arc<PlanProperties>,
 }
 
@@ -195,6 +200,7 @@ impl StreamingMatchWindowExec {
             seq,
             unmatched,
             unordered_grouped,
+            metrics: ExecutionPlanMetricsSet::new(),
             cache: Arc::new(cache),
         })
     }
@@ -370,6 +376,12 @@ impl ExecutionPlan for StreamingMatchWindowExec {
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false]
     }
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        CardinalityEffect::Equal
+    }
+    fn metrics(&self) -> Option<MetricsSet> {
+        Some(self.metrics.clone_inner())
+    }
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
@@ -421,41 +433,65 @@ impl ExecutionPlan for StreamingMatchWindowExec {
             reservation: MemoryConsumer::new("StreamingMatchWindowExec")
                 .register(context.memory_pool()),
         };
+        let baseline = BaselineMetrics::new(&self.metrics, partition);
         let output_schema = Arc::clone(&schema);
         let stream = futures::stream::try_unfold(
-            (input, state, output_schema, false),
-            |(mut input, mut state, output_schema, done)| async move {
+            (input, state, output_schema, baseline, false),
+            |(mut input, mut state, output_schema, baseline, done)| async move {
                 if done {
+                    baseline.done();
                     return Ok(None);
                 }
                 loop {
                     match input.next().await {
                         Some(Ok(incoming)) => {
-                            let out = if state.max_lookahead == 0 {
-                                Some(state.batch(incoming, Arc::clone(&output_schema))?)
-                            } else if incoming.num_rows() == 0 {
-                                Some(RecordBatch::new_empty(Arc::clone(&output_schema)))
-                            } else {
-                                state.push_with_lookahead(
-                                    incoming,
-                                    Arc::clone(&output_schema),
-                                )?
-                            };
+                            let out =
+                                {
+                                    let _timer = baseline.elapsed_compute().timer();
+                                    if state.max_lookahead == 0 {
+                                        Some(state.batch(
+                                            incoming,
+                                            Arc::clone(&output_schema),
+                                        )?)
+                                    } else if incoming.num_rows() == 0 {
+                                        Some(RecordBatch::new_empty(Arc::clone(
+                                            &output_schema,
+                                        )))
+                                    } else {
+                                        state.push_with_lookahead(
+                                            incoming,
+                                            Arc::clone(&output_schema),
+                                        )?
+                                    }
+                                };
                             if let Some(out) = out {
+                                let out = out.record_output(&baseline);
                                 return Ok(Some((
                                     out,
-                                    (input, state, output_schema, false),
+                                    (input, state, output_schema, baseline, false),
                                 )));
                             }
                         }
-                        Some(Err(err)) => return Err(err),
+                        Some(Err(err)) => {
+                            baseline.done();
+                            return Err(err);
+                        }
                         None => {
-                            let flushed =
-                                state.flush_pending(Arc::clone(&output_schema))?;
+                            let flushed = {
+                                let _timer = baseline.elapsed_compute().timer();
+                                state.flush_pending(Arc::clone(&output_schema))?
+                            };
                             state.clear_carry();
                             state.reservation.free();
-                            return Ok(flushed
-                                .map(|out| (out, (input, state, output_schema, true))));
+                            if let Some(out) = flushed {
+                                let out = out.record_output(&baseline);
+                                return Ok(Some((
+                                    out,
+                                    (input, state, output_schema, baseline, true),
+                                )));
+                            }
+                            baseline.done();
+                            return Ok(None);
                         }
                     }
                 }

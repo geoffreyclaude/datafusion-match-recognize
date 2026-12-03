@@ -25,7 +25,6 @@ use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{Result, ScalarValue};
-use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 use datafusion::physical_plan::expressions::{Column, Literal};
@@ -140,16 +139,6 @@ fn add_managed_aggregate(
     aggregate_id: AggregateId,
     counts_every_row: bool,
 ) -> (RecordBatch, AggregateProgram, String) {
-    let function = AggregateFunction {
-        func: Arc::clone(&udaf),
-        params: AggregateFunctionParams {
-            args: vec![],
-            distinct: false,
-            filter: None,
-            order_by: vec![],
-            null_treatment: None,
-        },
-    };
     let column_name = managed_aggregate_col_name(aggregate_id.index());
     let expression = Arc::new(
         AggregateExprBuilder::new(udaf, vec![input])
@@ -158,6 +147,7 @@ fn add_managed_aggregate(
             .build()
             .expect("managed aggregate expression should build"),
     );
+    let function_display = expression.name().to_owned();
     let data_type = expression.field().data_type().clone();
     let mut fields = batch.schema().fields().to_vec();
     fields.push(Arc::new(Field::new(&column_name, data_type.clone(), true)));
@@ -174,7 +164,7 @@ fn add_managed_aggregate(
     let program = AggregateProgram::try_new(
         aggregate_id,
         expression,
-        function,
+        function_display,
         backend,
         AccumulatorInputMode::Batch,
         counts_every_row,

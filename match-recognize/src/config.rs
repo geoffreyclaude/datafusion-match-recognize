@@ -27,7 +27,145 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crate::nfa::PatternCompileLimits;
-use datafusion::common::{DataFusionError, config::ConfigExtension, extensions_options};
+use datafusion::common::{DataFusionError, config::ConfigExtension};
+
+fn collect_config_entries<T: datafusion::common::config::ConfigField>(
+    field: &T,
+    key_prefix: &str,
+) -> Vec<datafusion::common::config::ConfigEntry> {
+    struct Visitor(Vec<datafusion::common::config::ConfigEntry>);
+
+    impl datafusion::common::config::Visit for Visitor {
+        fn some<V: std::fmt::Display>(
+            &mut self,
+            key: &str,
+            value: V,
+            description: &'static str,
+        ) {
+            self.0.push(datafusion::common::config::ConfigEntry {
+                key: key.to_string(),
+                value: Some(value.to_string()),
+                description,
+            });
+        }
+
+        fn none(&mut self, key: &str, description: &'static str) {
+            self.0.push(datafusion::common::config::ConfigEntry {
+                key: key.to_string(),
+                value: None,
+                description,
+            });
+        }
+    }
+
+    let mut visitor = Visitor(Vec::new());
+    field.visit(&mut visitor, key_prefix, "");
+    visitor.0
+}
+
+/// Defines a nested configuration namespace that preserves `#[non_exhaustive]`
+/// and [`datafusion::common::config::ExtensionOptions`] while honoring
+/// `key_prefix` during [`datafusion::common::config::ConfigField::visit`].
+///
+/// DataFusion's `extensions_options!` macro ignores `key_prefix` in `visit()`,
+/// which drops section prefixes (such as `limits.` / `scheduler.` /
+/// `diagnostics.`) from `MatchRecognizeConfig::entries()` and breaks
+/// config-extension propagation (`entries()` -> `set()`).
+macro_rules! nested_extension_options {
+    (
+        $(#[doc = $struct_d:tt])*
+        $vis:vis struct $struct_name:ident {
+            $(
+                $(#[doc = $d:tt])*
+                $field_vis:vis $field_name:ident : $field_type:ty, default = $default:expr
+            )*$(,)*
+        }
+    ) => {
+        $(#[doc = $struct_d])*
+        #[derive(Debug, Clone)]
+        #[non_exhaustive]
+        $vis struct $struct_name {
+            $(
+                $(#[doc = $d])*
+                $field_vis $field_name: $field_type,
+            )*
+        }
+
+        impl Default for $struct_name {
+            fn default() -> Self {
+                Self {
+                    $($field_name: $default),*
+                }
+            }
+        }
+
+        impl datafusion::common::config::ExtensionOptions for $struct_name {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+
+            fn cloned(&self) -> Box<dyn datafusion::common::config::ExtensionOptions> {
+                Box::new(self.clone())
+            }
+
+            fn set(&mut self, key: &str, value: &str) -> datafusion::common::Result<()> {
+                datafusion::common::config::ConfigField::set(self, key, value)
+            }
+
+            fn entries(&self) -> Vec<datafusion::common::config::ConfigEntry> {
+                collect_config_entries(self, "")
+            }
+        }
+
+        impl datafusion::common::config::ConfigField for $struct_name {
+            fn set(&mut self, key: &str, value: &str) -> datafusion::common::Result<()> {
+                let (key, rem) = key.split_once('.').unwrap_or((key, ""));
+                match key {
+                    $(
+                        stringify!($field_name) => {
+                            datafusion::common::config::ConfigField::set(
+                                &mut self.$field_name,
+                                rem,
+                                value,
+                            )
+                        }
+                    )*
+                    _ => datafusion::common::config_err!(
+                        "Config value \"{}\" not found on {}",
+                        key,
+                        stringify!($struct_name)
+                    ),
+                }
+            }
+
+            fn visit<V: datafusion::common::config::Visit>(
+                &self,
+                v: &mut V,
+                key_prefix: &str,
+                _description: &'static str,
+            ) {
+                $(
+                    let key = if key_prefix.is_empty() {
+                        stringify!($field_name).to_string()
+                    } else {
+                        format!("{key_prefix}.{}", stringify!($field_name))
+                    };
+                    let desc = concat!($($d),*).trim();
+                    datafusion::common::config::ConfigField::visit(
+                        &self.$field_name,
+                        v,
+                        key.as_str(),
+                        desc,
+                    );
+                )*
+            }
+        }
+    };
+}
 
 /// Default maximum number of dynamic scalar/array pairs retained per scan.
 pub const DEFAULT_SINGLE_ROW_ARRAY_CACHE_MAX_ENTRIES: usize = 256;
@@ -113,7 +251,7 @@ pub const DEFAULT_PARALLEL_MIN_ROWS_MULTIPLIER: usize = 8;
 /// Default batch size used when computing parallel_no_partition_min_rows_per_task.
 pub const DEFAULT_BATCH_SIZE: usize = 8192;
 
-extensions_options! {
+nested_extension_options! {
     /// Stable resource and safety limits for pattern matching.
     pub struct MatchRecognizeLimits {
         /// Soft active-work slice in microseconds, shared by matching and its
@@ -177,7 +315,7 @@ impl MatchRecognizeLimits {
     }
 }
 
-extensions_options! {
+nested_extension_options! {
     /// Advanced parallel scheduler settings.
     pub struct MatchRecognizeSchedulerConfig {
         /// Minimum core rows per parallel Halo task, with or without `PARTITION BY`.
@@ -187,7 +325,7 @@ extensions_options! {
     }
 }
 
-extensions_options! {
+nested_extension_options! {
     /// Unstable diagnostic overrides used by differential tests and debugging.
     ///
     /// These switches select implementation fallbacks; they are not durable
@@ -224,7 +362,7 @@ extensions_options! {
     }
 }
 
-extensions_options! {
+nested_extension_options! {
     /// Session-scoped `MATCH_RECOGNIZE` configuration.
     ///
     /// Insert the configuration before creating the session-state builder:
@@ -260,7 +398,7 @@ impl ConfigExtension for MatchRecognizeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::common::config::ConfigOptions;
+    use datafusion::common::config::{ConfigOptions, ExtensionOptions};
 
     #[test]
     fn public_defaults_bound_scheduling_and_compilation() {
@@ -307,15 +445,90 @@ mod tests {
         options.extensions.insert(MatchRecognizeConfig::default());
         let entries = options.entries();
         for key in [
-            "cancellation_poll_interval",
-            "disable_compact_paths",
-            "single_row_array_cache_max_entries",
-            "single_row_array_cache_max_bytes",
-            "disable_managed_aggregates",
-            "disable_register_aggregate_backend",
-            "disable_static_extraction",
+            "limits.cancellation_poll_interval",
+            "limits.single_row_array_cache_max_entries",
+            "limits.single_row_array_cache_max_bytes",
+            "scheduler.parallel_no_partition_min_rows_per_task",
+            "diagnostics.disable_compact_paths",
+            "diagnostics.disable_managed_aggregates",
+            "diagnostics.disable_register_aggregate_backend",
+            "diagnostics.disable_static_extraction",
         ] {
             assert!(entries.iter().any(|entry| entry.key == key), "{key}");
+        }
+    }
+
+    #[test]
+    fn entries_round_trip_through_extension_set_and_config_options() {
+        let mut source = MatchRecognizeConfig::default();
+        source.limits.yield_slice_micros = 2_500;
+        source.limits.cancellation_poll_interval = 64;
+        source.limits.execution_deadline_millis = 5_000;
+        source.limits.pattern_max_permute_branches = 128;
+        source.limits.pattern_max_nfa_states = 10_000;
+        source.limits.pattern_max_epsilon_closure_entries = 50_000;
+        source.limits.pattern_max_dense_transition_cells = 100_000;
+        source.limits.single_row_array_cache_max_entries = 32;
+        source.limits.single_row_array_cache_max_bytes = 8_192;
+        source.scheduler.parallel_no_partition_min_rows_per_task = 4_096;
+        source.diagnostics.disable_pattern_optimizer = true;
+        source.diagnostics.disable_hash_grouped_ordering = true;
+        source.diagnostics.disable_pre_sort_partition_pruning = true;
+        source.diagnostics.disable_statistics_absence_pruning = true;
+        source.diagnostics.disable_compact_paths = true;
+        source.diagnostics.disable_parallel_no_partition = true;
+        source.diagnostics.disable_managed_aggregates = true;
+        source.diagnostics.disable_register_aggregate_backend = true;
+        source.diagnostics.disable_static_extraction = true;
+
+        let mut via_extension = MatchRecognizeConfig::default();
+        let mut via_options = ConfigOptions::default();
+        via_options
+            .extensions
+            .insert(MatchRecognizeConfig::default());
+
+        let entries = source.entries();
+        assert!(!entries.is_empty());
+        for entry in &entries {
+            let value = entry.value.as_deref().expect("all entries have values");
+            via_extension.set(&entry.key, value).unwrap_or_else(|e| {
+                panic!("extension set failed for {}: {e}", entry.key)
+            });
+            via_options
+                .set(&format!("match_recognize.{}", entry.key), value)
+                .unwrap_or_else(|e| {
+                    panic!("ConfigOptions set failed for {}: {e}", entry.key)
+                });
+        }
+
+        let via_options = via_options
+            .extensions
+            .get::<MatchRecognizeConfig>()
+            .unwrap();
+        for target in [&via_extension, via_options] {
+            assert_eq!(target.entries(), entries);
+        }
+
+        // Verify ConfigField::visit honors a non-empty key_prefix on MatchRecognizeConfig.
+        let prefixed = collect_config_entries(&source, "match_recognize");
+        assert!(
+            prefixed
+                .iter()
+                .any(|e| e.key == "match_recognize.limits.yield_slice_micros"),
+            "{prefixed:?}"
+        );
+
+        // Nested sub-structs emit unprefixed leaf keys and reject invalid paths.
+        let limit_entries = MatchRecognizeLimits::default().entries();
+        assert!(
+            limit_entries.iter().all(|e| !e.key.starts_with('.')),
+            "{limit_entries:?}"
+        );
+        for bad_key in ["", "unknown", "limits", "limits.unknown"] {
+            assert!(
+                via_extension.set(bad_key, "1").is_err(),
+                "expected error for invalid config key '{bad_key}'"
+            );
         }
     }
 

@@ -2510,3 +2510,42 @@ fn streaming_min_max_supports_temporal_string_float32_and_boolean_across_batches
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn streaming_match_window_reports_baseline_metrics_and_cardinality() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("mn", DataType::Int64, true),
+        Field::new("seq", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![Some(1), Some(1), Some(2)])),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        ],
+    )?;
+
+    for lookahead in [false, true] {
+        let exec = shift_exec(vec![batch.clone()], lookahead)?;
+        assert!(matches!(
+            exec.cardinality_effect(),
+            CardinalityEffect::Equal
+        ));
+        let ctx = Arc::new(TaskContext::default());
+        let stream = exec.execute(0, ctx)?;
+        let out: Vec<RecordBatch> = futures::TryStreamExt::try_collect(stream).await?;
+        let total_rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 3);
+
+        let metrics = exec
+            .metrics()
+            .expect("StreamingMatchWindowExec must expose baseline metrics");
+        assert_eq!(metrics.output_rows(), Some(3));
+        assert!(
+            metrics.elapsed_compute().is_some_and(|ns| ns > 0),
+            "expected positive elapsed_compute, got {:?}",
+            metrics.elapsed_compute()
+        );
+    }
+    Ok(())
+}

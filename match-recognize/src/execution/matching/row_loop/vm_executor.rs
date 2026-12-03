@@ -299,9 +299,6 @@ mod tests {
         use crate::execution::matching::ResolvedInputColumn;
         use crate::execution::matching::program::contracts::AggregateProgram;
         use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
-        use datafusion::logical_expr::expr::{
-            AggregateFunction, AggregateFunctionParams,
-        };
         let rows = values.len();
         let base_schema = Arc::new(Schema::new(vec![
             Field::new("id", values.data_type().clone(), false),
@@ -343,19 +340,11 @@ mod tests {
         );
         let symbol = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
         let counts_every_row = function.name() == "count";
+        let function_display = format!("{}(id)", function.name());
         let aggregate = AggregateProgram::try_new(
             AggregateId::try_new(0, 1).unwrap(),
             expression,
-            AggregateFunction {
-                func: function,
-                params: AggregateFunctionParams {
-                    args: vec![col("id")],
-                    distinct: false,
-                    filter: None,
-                    order_by: vec![],
-                    null_treatment: None,
-                },
-            },
+            function_display,
             ManagedAggregateBackend::Registers,
             AccumulatorInputMode::Batch,
             counts_every_row,

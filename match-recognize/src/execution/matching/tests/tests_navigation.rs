@@ -72,7 +72,6 @@ mod navigation_tests {
     use datafusion::functions_aggregate::first_last::{
         first_value_udaf, last_value_udaf,
     };
-    use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
     use datafusion::logical_expr::{AggregateUDF, Operator};
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::aggregate::{
@@ -166,21 +165,6 @@ mod navigation_tests {
         )
     }
 
-    fn managed_aggregate_function(
-        expression: &AggregateFunctionExpr,
-    ) -> AggregateFunction {
-        AggregateFunction {
-            func: Arc::new(expression.fun().clone()),
-            params: AggregateFunctionParams {
-                args: vec![],
-                distinct: false,
-                filter: None,
-                order_by: vec![],
-                null_treatment: None,
-            },
-        }
-    }
-
     fn managed_navigation_driver(
         batch: RecordBatch,
         managed_aggregate: Arc<AggregateFunctionExpr>,
@@ -234,11 +218,11 @@ mod navigation_tests {
         } else {
             test_symbol_programs_for_automaton(compiled.as_ref(), &local_predicates, 1)
         };
-        let function = managed_aggregate_function(&managed_aggregate);
+        let function_display = managed_aggregate.name().to_owned();
         let aggregate_program = AggregateProgram::try_new(
             AggregateId::try_new(0, 1).unwrap(),
             managed_aggregate,
-            function,
+            function_display,
             backend,
             input_mode,
             false,
@@ -332,11 +316,11 @@ mod navigation_tests {
             "first",
         );
         let aggregate_count = if mixed_backend { 2 } else { 1 };
-        let first_function = managed_aggregate_function(&first_expression);
+        let first_display = first_expression.name().to_owned();
         let first_program = AggregateProgram::try_new(
             AggregateId::try_new(0, aggregate_count).unwrap(),
             first_expression,
-            first_function,
+            first_display,
             ManagedAggregateBackend::Accumulator,
             AccumulatorInputMode::Batch,
             false,
@@ -467,11 +451,11 @@ mod navigation_tests {
         };
         let aggregate_expression =
             managed_value_expr(udf, id_column, Arc::clone(&schema), "resume");
-        let function = managed_aggregate_function(&aggregate_expression);
+        let function_display = aggregate_expression.name().to_owned();
         let aggregate_program = AggregateProgram::try_new(
             AggregateId::try_new(0, 1).unwrap(),
             aggregate_expression,
-            function,
+            function_display,
             backend,
             AccumulatorInputMode::Batch,
             false,

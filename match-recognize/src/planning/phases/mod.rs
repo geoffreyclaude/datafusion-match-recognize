@@ -31,6 +31,7 @@ pub(crate) use crate::planning::define::preparation::{
 pub(crate) use input_keys::prepared_key_source;
 pub(crate) use input_keys::{
     materialize_partition_keys, materialize_volatile_keys, normalize_partition_keys,
+    partition_float_key_udf, volatile_key_udf,
 };
 pub(crate) use node_assembly::{
     MatcherNodeSpec, MatcherOutputMode, NodeOutputSpec, assemble_node_from_logical_parts,

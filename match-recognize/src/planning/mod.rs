@@ -99,6 +99,17 @@ pub(crate) mod symbol_relationships;
 mod type_validation;
 mod vm_assembly;
 
+/// Internal scalar UDFs emitted into physical plans (for canonical float
+/// partitioning and volatile partition-key tagging) that must be present in
+/// session `FunctionRegistry` so physical protobuf decoding resolves them.
+pub(crate) fn internal_scalar_udfs() -> [Arc<ScalarUDF>; 3] {
+    [
+        phases::partition_float_key_udf(),
+        phases::volatile_key_udf(),
+        logical::logical_node::raw_group_key_udf(),
+    ]
+}
+
 /// Whether a row-local input expression can move across an ordered matcher boundary
 /// without changing errors or the number of volatile calls.
 pub(crate) fn can_reorder_input_scalar(

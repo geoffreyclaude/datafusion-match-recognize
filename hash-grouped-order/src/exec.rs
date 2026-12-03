@@ -29,7 +29,7 @@ use datafusion::physical_expr_common::sort_expr::{
     PhysicalSortRequirement,
 };
 use datafusion::physical_plan::execution_plan::{
-    Boundedness, EmissionType, PlanProperties, Statistics,
+    Boundedness, CardinalityEffect, EmissionType, PlanProperties, Statistics,
 };
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
@@ -496,6 +496,14 @@ impl ExecutionPlan for HashGroupedOrderExec {
         vec![false]
     }
 
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        if self.filter.is_some() {
+            CardinalityEffect::LowerEqual
+        } else {
+            CardinalityEffect::Equal
+        }
+    }
+
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
     }
@@ -716,6 +724,30 @@ mod tests {
         assert!(matches!(
             err,
             DataFusionError::Plan(msg) if msg.contains("volatile ORDER BY")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn cardinality_effect_reflects_filter_presence() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("p", DataType::Int32, false)]));
+        let base = HashGroupedOrderExec::try_new(
+            Arc::new(EmptyExec::new(schema)),
+            vec![Arc::new(Column::new("p", 0))],
+            vec![],
+            HashGroupedOrderConfig::default(),
+        )?;
+        assert!(matches!(
+            base.cardinality_effect(),
+            CardinalityEffect::Equal
+        ));
+
+        let filtered = base.with_partition_filter(
+            crate::filter::BoundedPartitionFilter::wrap(None, 2, None).unwrap(),
+        )?;
+        assert!(matches!(
+            filtered.cardinality_effect(),
+            CardinalityEffect::LowerEqual
         ));
         Ok(())
     }

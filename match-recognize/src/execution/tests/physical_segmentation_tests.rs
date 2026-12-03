@@ -29,9 +29,8 @@ use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::Result;
-use datafusion::functions_aggregate::count::count;
-use datafusion::logical_expr::expr::AggregateFunction;
-use datafusion::logical_expr::{Expr, Operator, col, lit};
+use datafusion::functions_aggregate::count::count_udaf;
+use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNullExpr, Literal};
@@ -213,25 +212,11 @@ fn incremental_prev_case() -> PhysicalSegmentationHarness {
     ])));
     test_case.input = RecordBatch::try_new(Arc::clone(schema), columns).unwrap();
 
-    let prev_function = AggregateFunction::new_udf(
-        crate::functions::udaf::mr_prev_udaf(),
-        vec![
-            col("score"),
-            lit(3_i64),
-            lit(ScalarValue::Int64(None)),
-            lit(true),
-            col("__mr_symbol_a"),
-        ],
-        false,
-        None,
-        vec![],
-        None,
-    );
     let runtime_a = SymbolId::try_new(1, test_case.automaton.num_symbols()).unwrap();
     let managed_index = schema.index_of(&managed_column_name).unwrap();
     let physical_prev = Arc::new(
         AggregateExprBuilder::new(
-            Arc::clone(&prev_function.func),
+            crate::functions::udaf::mr_prev_udaf(),
             vec![
                 Arc::new(Column::new("score", schema.index_of("score").unwrap())),
                 Arc::new(Literal::new(ScalarValue::Int64(Some(3)))),
@@ -251,7 +236,7 @@ fn incremental_prev_case() -> PhysicalSegmentationHarness {
     let aggregate_program = AggregateProgram::try_new(
         AggregateId::try_new(0, 1).unwrap(),
         physical_prev,
-        prev_function,
+        "prev(score, 3)",
         ManagedAggregateBackend::Registers,
         AccumulatorInputMode::PreviousValue,
         false,
@@ -363,12 +348,9 @@ fn with_managed_counts(
     for (index, name) in counted_symbols.iter().enumerate() {
         let id = symbol_id(*name);
         let column_name = managed_aggregate_col_name(index);
-        let Expr::AggregateFunction(function) = count(col("row_id")) else {
-            unreachable!("COUNT produces an aggregate expression");
-        };
         let expression = Arc::new(
             AggregateExprBuilder::new(
-                Arc::clone(&function.func),
+                count_udaf(),
                 vec![Arc::new(Column::new("row_id", 1))],
             )
             .schema(Arc::clone(&test_case.schema))
@@ -378,7 +360,7 @@ fn with_managed_counts(
         test_case.aggregate_programs.push(AggregateProgram::try_new(
             AggregateId::try_new(index, counted_symbols.len()).unwrap(),
             expression,
-            function,
+            "count(row_id)",
             backend,
             AccumulatorInputMode::Batch,
             true,

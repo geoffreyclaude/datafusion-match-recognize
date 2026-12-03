@@ -688,7 +688,6 @@ fn qualified_count_accumulator_with_non_primitive_unqualified_accumulator_disabl
     use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
     use datafusion::functions_aggregate::first_last::first_value_udaf;
     use datafusion::logical_expr::Operator;
-    use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_plan::expressions::{BinaryExpr, Column, Literal};
     use datafusion::scalar::ScalarValue;
@@ -751,20 +750,11 @@ fn qualified_count_accumulator_with_non_primitive_unqualified_accumulator_disabl
             .build()
             .unwrap(),
         );
-        let first_fn = AggregateFunction {
-            func: first_udaf,
-            params: AggregateFunctionParams {
-                args: vec![],
-                distinct: false,
-                filter: None,
-                order_by: vec![],
-                null_treatment: None,
-            },
-        };
+        let first_display = first_expr.name().to_owned();
         let first_agg = AggregateProgram::try_new(
             AggregateId::try_new(1, 2).unwrap(),
             first_expr,
-            first_fn,
+            first_display,
             ManagedAggregateBackend::Accumulator,
             AccumulatorInputMode::Batch,
             false,

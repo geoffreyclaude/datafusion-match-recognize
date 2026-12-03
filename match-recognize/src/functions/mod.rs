@@ -58,7 +58,10 @@ pub mod udwf;
 pub fn register_all(
     registry: &mut dyn FunctionRegistry,
 ) -> datafusion::common::Result<()> {
-    for function in udf::functions() {
+    for function in udf::functions()
+        .into_iter()
+        .chain(crate::planning::internal_scalar_udfs())
+    {
         let name = function.name().to_string();
         if registry.register_udf(function)?.is_some() {
             debug!("Overwrite existing UDF: {name}");
@@ -93,6 +96,13 @@ mod tests {
         register_all(&mut registry).unwrap();
         for name in ["first", "last", "prev", "next"] {
             assert_eq!(registry.udwf(name).unwrap().name(), name);
+        }
+        for name in [
+            "__mr_partition_float_key",
+            "__mr_volatile_key",
+            "__mr_raw_group_key",
+        ] {
+            assert_eq!(registry.udf(name).unwrap().name(), name);
         }
         for name in [
             "__mr_first_agg",
