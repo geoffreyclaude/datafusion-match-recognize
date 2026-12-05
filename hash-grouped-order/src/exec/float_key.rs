@@ -30,7 +30,7 @@ use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::PhysicalExpr;
 
 #[derive(Debug, Eq)]
-struct CanonicalFloatKey(Arc<dyn PhysicalExpr>);
+pub(crate) struct CanonicalFloatKey(Arc<dyn PhysicalExpr>);
 
 impl PartialEq for CanonicalFloatKey {
     fn eq(&self, other: &Self) -> bool {
@@ -95,6 +95,48 @@ impl PhysicalExpr for CanonicalFloatKey {
         write!(f, "canonical_float_group(")?;
         self.0.fmt_sql(f)?;
         write!(f, ")")
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion::physical_expr::proto::PhysicalExprEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto::protobuf::PhysicalExprNode>> {
+        Ok(Some(
+            datafusion::physical_expr::proto::extension_expr_node::<Self>(
+                ctx,
+                Vec::new(),
+                self.children(),
+            )?,
+        ))
+    }
+}
+
+#[cfg(feature = "proto")]
+impl datafusion::physical_expr::proto::ExtensionExprFromProto for CanonicalFloatKey {
+    const NAME: &'static str = "datafusion-hash-grouped-order.CanonicalFloatKey";
+
+    fn try_from_proto(
+        node: &datafusion_proto::protobuf::PhysicalExprNode,
+        ctx: &datafusion::physical_expr::proto::PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        let Some(datafusion_proto::protobuf::physical_expr_node::ExprType::Extension(
+            extension,
+        )) = &node.expr_type
+        else {
+            return datafusion::common::internal_err!(
+                "CanonicalFloatKey expected Extension expression node, got {:?}",
+                node.expr_type
+            );
+        };
+        let [child_node] = extension.inputs.as_slice() else {
+            return datafusion::common::plan_err!(
+                "CanonicalFloatKey expected 1 child expression, got {}",
+                extension.inputs.len()
+            );
+        };
+        let child = ctx.decode(child_node)?;
+        Ok(Arc::new(Self(child)))
     }
 }
 

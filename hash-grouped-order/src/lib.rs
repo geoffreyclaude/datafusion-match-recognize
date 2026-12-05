@@ -48,6 +48,8 @@ pub mod filter;
 pub mod gather;
 pub mod metrics;
 pub mod optimizer;
+#[cfg(feature = "proto")]
+pub mod proto;
 pub mod sort_partition;
 mod spill;
 pub mod stream;

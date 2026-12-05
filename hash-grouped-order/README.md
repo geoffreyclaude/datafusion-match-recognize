@@ -112,6 +112,12 @@ untouched automatically.
   ([`BooleanColumnsMaskFilter`][bool-filter-docs],
   [`PackedMaskColumnFilter`][packed-filter-docs]), spill settings, input-order
   hints, and cooperative yielding.
+- Optional `proto` feature (`proto` module): trusted-encoder internal
+  coordinator-to-worker protobuf serialization and decoding via DataFusion's
+  `ProtoDecoderRegistry` (`register_proto` / `register_session_proto`) for
+  `HashGroupedOrderExec`, canonical float keys, built-in
+  `PartitionMaskExtractor` implementations, and external filter extensions
+  (`ExtensionPartitionMaskExtractorFromProto`).
 
 ## DataFusion Compatibility
 
