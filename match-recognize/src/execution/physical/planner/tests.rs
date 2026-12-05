@@ -2307,8 +2307,8 @@ async fn limit_bounds_skip_halo_when_within_core_rows() -> Result<()> {
         transcript.join("\n"),
         "\
 small LIMIT skips Halo (LIMIT 5 OFFSET 3) => Coalesce -> Matcher(PackedComparisons, fetch=8) -> Repartition(Hash([k], 4), in=1)
-large LIMIT keeps Halo (LIMIT 200) => HaloFinalize(renumber=true) -> Matcher(PackedComparisons) -> Repartition(Hash([__mr_halo_group_id, __mr_halo_chunk_id], 4), in=1) -> HaloChunk(core=64)
-ordered LIMIT keeps Halo (ORDER BY first_ts DESC LIMIT 5) => Sort -> HaloFinalize(renumber=true) -> Matcher(PackedComparisons) -> Repartition(Hash([__mr_halo_group_id, __mr_halo_chunk_id], 4), in=1) -> HaloChunk(core=64)
+large LIMIT keeps Halo (LIMIT 200) => Coalesce -> HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=1) -> HaloChunk(core=64, parallel_keyed)
+ordered LIMIT keeps Halo (ORDER BY first_ts DESC LIMIT 5) => Sort -> HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=1) -> HaloChunk(core=64, parallel_keyed)
 zero-row LIMIT skips Halo (LIMIT 0 OFFSET 100000) => Empty"
     );
     Ok(())
@@ -2826,5 +2826,329 @@ async fn attach_limit_bounds_preserves_grouped_output_plan() -> Result<()> {
         .map(|b| b.num_rows())
         .sum();
     assert_eq!(total_rows, 1);
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn keyed_private_chunk_halo_preserves_hash_partitioning_for_single_stage_aggregate()
+-> Result<()> {
+    use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::physical_plan::Partitioning;
+
+    let batch = k_ts_val_batch((1..=2_i64).flat_map(|k| {
+        (1..=128_i64).map(move |ts| (k, ts, if ts % 2 == 1 { 5 } else { 20 + k }))
+    }))?;
+    let sort = vec![col("k").sort(true, false), col("ts").sort(true, false)];
+    let make_ctx = |disable_halo: bool| {
+        stats_halo_ctx(
+            vec![vec![batch.clone()]],
+            sort.clone(),
+            256,
+            Some(2),
+            4,
+            8192,
+            |mr| {
+                mr.scheduler.parallel_no_partition_min_rows_per_task = 8;
+                mr.diagnostics.disable_parallel_no_partition = disable_halo;
+            },
+        )
+    };
+
+    let sql = "SELECT k, first_ts, vals FROM t MATCH_RECOGNIZE (
+                   PARTITION BY k ORDER BY ts
+                   MEASURES FIRST(ts) AS first_ts, ARRAY_AGG(val ORDER BY ts) AS vals
+                   ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+               ) ORDER BY k, first_ts";
+    let halo_ctx = make_ctx(false)?;
+    let halo_plan = halo_ctx.sql(sql).await?.create_physical_plan().await?;
+    assert_eq!(
+        plan_route_summary(halo_plan.as_ref()),
+        "Sort -> Agg(SinglePartitioned) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=1) -> HaloChunk(core=8, parallel_keyed)"
+    );
+    let mut saw_hash_matcher = false;
+    halo_plan.apply(|node| {
+        if let Some(m) = node.downcast_ref::<MatchRecognizePatternExec>()
+            && let Partitioning::Hash(exprs, 4) = m.properties().output_partitioning()
+        {
+            assert_eq!(exprs.len(), 2);
+            saw_hash_matcher = true;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(saw_hash_matcher, "expected Hash([k, chunk_id], 4)");
+
+    let expected =
+        pretty_format_batches(&make_ctx(true)?.sql(sql).await?.collect().await?)?
+            .to_string();
+    let actual = pretty_format_batches(
+        &datafusion::physical_plan::collect(halo_plan, halo_ctx.task_ctx()).await?,
+    )?
+    .to_string();
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn parallel_keyed_halo_lifts_single_partition_gate_for_low_ndv_presorted_input()
+-> Result<()> {
+    use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::datasource::MemTable;
+
+    let make_parts = |key_order: [i64; 2]| -> Result<Vec<Vec<_>>> {
+        (0..4_i64)
+            .map(|p| {
+                Ok(vec![k_ts_val_batch(key_order.into_iter().flat_map(
+                    move |k| {
+                        (0..32_i64).map(move |j| {
+                            let ts = p * 32 + j + 1;
+                            (k, ts, if ts % 2 == 0 { 5 } else { 20 + k })
+                        })
+                    },
+                ))?])
+            })
+            .collect()
+    };
+    let parts = make_parts([1, 2])?;
+    let sort_asc = vec![col("k").sort(true, false), col("ts").sort(true, false)];
+    let make_ctx = |ndv: usize, disable_halo: bool| {
+        stats_halo_ctx(
+            parts.clone(),
+            sort_asc.clone(),
+            256,
+            Some(ndv),
+            4,
+            8192,
+            |mr| {
+                mr.scheduler.parallel_no_partition_min_rows_per_task = 8;
+                mr.diagnostics.disable_parallel_no_partition = disable_halo;
+            },
+        )
+    };
+
+    // 1. Low NDV (2 < 4) on 4-partition pre-sorted input: projected & omitted key both stream
+    // with zero CoalescePartitionsExec, zero SortExec, zero HashGroupedOrderExec, zero group ID.
+    let low_ndv = make_ctx(2, false)?;
+    let baseline = make_ctx(2, true)?;
+    let projected_sql = "SELECT k, mn, first_ts, last_val FROM t MATCH_RECOGNIZE (
+                             PARTITION BY k ORDER BY ts
+                             MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts, LAST(val) AS last_val
+                             ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+                         ) ORDER BY k, mn";
+    let omitted_sql = "SELECT mn, first_ts, last_val FROM t MATCH_RECOGNIZE (
+                           PARTITION BY k ORDER BY ts
+                           MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts, LAST(val) AS last_val
+                           ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+                       ) ORDER BY first_ts, mn, last_val";
+    let mut transcript = Vec::new();
+    for (label, sql) in [
+        ("low-NDV projected key", projected_sql),
+        ("low-NDV omitted key", omitted_sql),
+    ] {
+        let plan = low_ndv.sql(sql).await?.create_physical_plan().await?;
+        transcript.push(format!("{label} => {}", plan_route_summary(plan.as_ref())));
+        let actual = pretty_format_batches(
+            &datafusion::physical_plan::collect(plan, low_ndv.task_ctx()).await?,
+        )?
+        .to_string();
+        let expected = pretty_format_batches(&baseline.sql(sql).await?.collect().await?)?
+            .to_string();
+        assert_eq!(actual, expected, "{label} parity mismatch");
+    }
+
+    // 2. High NDV (16 >= 4) stays on ordinary route.
+    let high_plan = make_ctx(16, false)?
+        .sql(projected_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    transcript.push(format!(
+        "high-NDV ordinary route => {}",
+        plan_route_summary(high_plan.as_ref())
+    ));
+
+    // 3. DESC NULLS FIRST pre-sorted keys also stay sort-free inside Halo with exact parity.
+    let desc_table: Arc<dyn datafusion::datasource::TableProvider> = Arc::new(
+        MemTable::try_new(k_ts_val_schema(), make_parts([2, 1])?)?.with_sort_order(vec![
+            vec![col("k").sort(false, true), col("ts").sort(true, false)],
+        ]),
+    );
+    low_ndv.register_table("skewed_desc", Arc::clone(&desc_table))?;
+    baseline.register_table("skewed_desc", desc_table)?;
+    let desc_sql = "SELECT k, mn, first_ts FROM skewed_desc MATCH_RECOGNIZE (
+                        PARTITION BY k ORDER BY ts
+                        MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts
+                        ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
+                    ) ORDER BY k, mn";
+    let desc_plan = low_ndv.sql(desc_sql).await?.create_physical_plan().await?;
+    transcript.push(format!(
+        "DESC NULLS FIRST presorted => {}",
+        plan_route_summary(desc_plan.as_ref())
+    ));
+    assert_eq!(
+        transcript.join("\n"),
+        "\
+low-NDV projected key => HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=4, preserve_order) -> HaloChunk(core=8, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order)
+low-NDV omitted key => Sort -> HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=4, preserve_order) -> HaloChunk(core=8, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order)
+high-NDV ordinary route => Matcher(PackedComparisons) -> HGO(emit=partition_key_order) -> Repartition(Hash([k], 4), in=4)
+DESC NULLS FIRST presorted => Sort -> HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=4, preserve_order) -> HaloChunk(core=8, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order)"
+    );
+    assert_eq!(
+        pretty_format_batches(
+            &datafusion::physical_plan::collect(desc_plan, low_ndv.task_ctx()).await?
+        )?
+        .to_string(),
+        pretty_format_batches(&baseline.sql(desc_sql).await?.collect().await?)?
+            .to_string()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn parallel_keyed_halo_deduplicates_duplicate_partition_keys() -> Result<()> {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+    let parts: Vec<_> = (0..4_i64)
+        .map(|p| {
+            Ok(vec![k_ts_val_batch((1..=2_i64).flat_map(move |k| {
+                (0..32_i64).map(move |j| {
+                    let ts = p * 32 + j + 1;
+                    (k, ts, [5, 15, 25][(ts as usize) % 3])
+                })
+            }))?])
+        })
+        .collect::<Result<_>>()?;
+    let sort = vec![col("k").sort(true, false), col("ts").sort(true, false)];
+    let make_ctx = |disable_halo: bool| {
+        stats_halo_ctx(parts.clone(), sort.clone(), 256, Some(2), 4, 16, |mr| {
+            mr.diagnostics.disable_parallel_no_partition = disable_halo;
+            mr.scheduler.parallel_no_partition_min_rows_per_task = 8;
+        })
+    };
+    let (base_ctx, halo_ctx) = (make_ctx(true)?, make_ctx(false)?);
+
+    let mut transcript = Vec::new();
+
+    // 1. Duplicate PARTITION BY k, k WITHOUT ORDER BY: exact matched (k, ts) rows + dense mns.
+    let sql_no_order = "SELECT k, ts, mn FROM t MATCH_RECOGNIZE (
+                            PARTITION BY k, k MEASURES MATCH_NUMBER() AS mn
+                            ALL ROWS PER MATCH PATTERN (A) DEFINE A AS val < 10
+                        ) ORDER BY k, ts";
+    let no_ord_plan = halo_ctx
+        .sql(sql_no_order)
+        .await?
+        .create_physical_plan()
+        .await?;
+    transcript.push(format!(
+        "duplicate PARTITION BY (no ORDER BY) => {}",
+        plan_route_summary(no_ord_plan.as_ref())
+    ));
+    let extract = |batches: &[RecordBatch]| {
+        let mut rows = Vec::new();
+        let mut by_k = std::collections::BTreeMap::<i64, Vec<i64>>::new();
+        for b in batches {
+            let c = |i| b.column(i).as_any().downcast_ref::<Int64Array>().unwrap();
+            let (ks, tss, mns) = (c(0), c(1), c(2));
+            for r in 0..b.num_rows() {
+                rows.push((ks.value(r), tss.value(r)));
+                by_k.entry(ks.value(r)).or_default().push(mns.value(r));
+            }
+        }
+        for v in by_k.values_mut() {
+            v.sort_unstable();
+        }
+        (rows, by_k)
+    };
+    assert_eq!(
+        extract(
+            &datafusion::physical_plan::collect(no_ord_plan, halo_ctx.task_ctx()).await?
+        ),
+        extract(&base_ctx.sql(sql_no_order).await?.collect().await?)
+    );
+
+    // 2. Duplicate PARTITION BY k, k WITH ORDER BY ts: HaloChunkExec advertises [k, chunk_id, ts]
+    // and stays streaming with zero SortExec inside Halo.
+    let sql_with_order = "SELECT k, ts, mn, first_ts FROM t MATCH_RECOGNIZE (
+                              PARTITION BY k, k ORDER BY ts
+                              MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts
+                              ALL ROWS PER MATCH PATTERN (A B C)
+                              DEFINE A AS val < 10, B AS val >= 10 AND val < 20, C AS val >= 20
+                          ) ORDER BY k, ts, mn";
+    let with_ord_plan = halo_ctx
+        .sql(sql_with_order)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let mut chunk_ord = None;
+    with_ord_plan.apply(|node| {
+        if node.name() == "HaloChunkExec" {
+            chunk_ord = Some(
+                node.properties()
+                    .output_ordering()
+                    .unwrap()
+                    .iter()
+                    .map(|se| se.expr.to_string())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let names = chunk_ord.expect("HaloChunkExec");
+    assert!(
+        names.len() == 3
+            && names[0].starts_with("k@")
+            && names[1].starts_with("__mr_halo_chunk_id@")
+            && names[2].starts_with("ts@"),
+        "unexpected ordering {names:?}"
+    );
+    transcript.push(format!(
+        "duplicate PARTITION BY (ORDER BY ts) => {}",
+        plan_route_summary(with_ord_plan.as_ref())
+    ));
+    assert_eq!(
+        pretty_format_batches(
+            &datafusion::physical_plan::collect(with_ord_plan, halo_ctx.task_ctx())
+                .await?
+        )?
+        .to_string(),
+        pretty_format_batches(&base_ctx.sql(sql_with_order).await?.collect().await?)?
+            .to_string()
+    );
+
+    // 3. PREV(val) (BoundedWindowAggExec below HaloChunkExec) + ORDER BY k, mn stays fully
+    // streaming with zero SortExec and zero HashGroupedOrderExec.
+    let sql_prev = "SELECT k, mn, first_ts, last_val FROM t MATCH_RECOGNIZE (
+                        PARTITION BY k ORDER BY ts
+                        MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts, LAST(val) AS last_val
+                        ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW PATTERN (A B)
+                        DEFINE A AS val < 20,
+                               B AS CAST(val AS DOUBLE) > PREV(CAST(val AS DOUBLE), 1, 0.0) AND AVG(B.val) > 0
+                    ) ORDER BY k, mn";
+    let prev_plan = halo_ctx.sql(sql_prev).await?.create_physical_plan().await?;
+    transcript.push(format!(
+        "PREV window + ORDER BY k, mn => {}",
+        plan_route_summary(prev_plan.as_ref())
+    ));
+    assert_eq!(
+        transcript.join("\n"),
+        "\
+duplicate PARTITION BY (no ORDER BY) => Sort -> HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=4, preserve_order) -> HaloChunk(core=8, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order)
+duplicate PARTITION BY (ORDER BY ts) => Sort -> Sort -> HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=4, preserve_order) -> HaloChunk(core=8, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order)
+PREV window + ORDER BY k, mn => HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=4, preserve_order) -> HaloChunk(core=8, parallel_keyed) -> BoundedWindow -> Repartition(Hash([k], 4), in=4, preserve_order)"
+    );
+    assert_eq!(
+        pretty_format_batches(
+            &datafusion::physical_plan::collect(prev_plan, halo_ctx.task_ctx()).await?
+        )?
+        .to_string(),
+        pretty_format_batches(&base_ctx.sql(sql_prev).await?.collect().await?)?
+            .to_string()
+    );
     Ok(())
 }

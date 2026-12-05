@@ -935,6 +935,12 @@ fn unpartitioned_halo_is_profitable(
 
 /// Split only clearly under-parallelized, already ordered keyed input. Statistics
 /// are cost hints, not a proof of group sizes or a condition of correct execution.
+///
+/// Note for distributed multi-file scans: local `DataSourceExec` only preserves
+/// `output_ordering` when each file group is individually ordered (non-overlapping
+/// file sort ranges or `target_partitions >= file_count`). If overlapping files
+/// are packed into fewer local groups before distributed splitting, `output_ordering`
+/// is absent here and execution stays on the ordinary route.
 fn keyed_halo_is_profitable(
     matcher: &MatchRecognizePatternExec,
     core_rows: NonZeroUsize,
@@ -945,7 +951,8 @@ fn keyed_halo_is_profitable(
     let input = Arc::clone(matcher.children()[0]);
     if keys.is_empty()
         || workers < 2
-        || input.output_partitioning().partition_count() != 1
+        || (matcher.raw_float_groups()
+            && input.output_partitioning().partition_count() != 1)
         || input.boundedness() != Boundedness::Bounded
         || !matcher
             .partition_by_sort_keys()
@@ -976,13 +983,14 @@ fn keyed_halo_is_profitable(
     if rows / core_rows.get() / workers < 2 {
         return false;
     }
+    let unique_keys = super::dedup_exprs(&keys);
     // Composite keys need more parallel headroom to justify chunking and merging.
-    let max_groups = workers / if keys.len() == 1 { 2 } else { 4 };
+    let max_groups = workers / if unique_keys.len() == 1 { 2 } else { 4 };
     // Exact column counts bound the combinations without assuming independence.
     // Inexact counts remain cost hints, not a bound on actual groups.
     let schema = input.schema();
     let mut groups = 1;
-    for key in &keys {
+    for key in &unique_keys {
         let Some(column) = key.downcast_ref::<PhysicalColumn>() else {
             return false;
         };

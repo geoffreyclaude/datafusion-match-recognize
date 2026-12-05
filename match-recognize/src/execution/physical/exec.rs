@@ -486,6 +486,10 @@ impl MatchRecognizePatternExec {
         self
     }
 
+    pub(crate) const fn raw_float_groups(&self) -> bool {
+        self.raw_float_groups
+    }
+
     pub(crate) fn with_candidate_start_core_rows(
         mut self,
         core_rows: NonZeroUsize,
@@ -520,31 +524,55 @@ impl MatchRecognizePatternExec {
             .match_number_column()
             .is_some();
         let original_ordering = self.bound.layout.order_by.clone();
-        let partition_by = self.bound.layout.partition_by.clone();
+        // Deduplicate repeated PARTITION BY keys (valid in SQL under ALL ROWS PER MATCH)
+        // so chunk ordering, hash partitioning, and parallel finalization match
+        // `LexOrdering::new`'s deduplicated key prefix.
+        let partition_by = super::dedup_exprs(&self.bound.layout.partition_by);
         let keyed = !partition_by.is_empty();
-        let required_input_ordering = if keyed {
-            let mut required_ordering = self.partition_by_sort_keys()?;
-            if let Some(ordering) = &original_ordering {
-                for sort_expr in ordering {
-                    if !required_ordering
-                        .iter()
-                        .any(|existing| existing.expr.eq(&sort_expr.expr))
-                    {
-                        required_ordering.push(sort_expr.clone());
-                    }
+        let mut partition_by_sort_keys = Vec::new();
+        if keyed {
+            for sort_expr in self.partition_by_sort_keys()? {
+                if !partition_by_sort_keys
+                    .iter()
+                    .any(|existing: &PhysicalSortExpr| existing.expr.eq(&sort_expr.expr))
+                {
+                    partition_by_sort_keys.push(sort_expr);
                 }
             }
-            LexOrdering::new(required_ordering)
+        }
+        let required_input_ordering = if keyed {
+            LexOrdering::new(
+                partition_by_sort_keys
+                    .iter()
+                    .chain(original_ordering.iter().flatten())
+                    .cloned(),
+            )
         } else {
             original_ordering.clone()
         };
+        // For keyed Halo without raw float grouping and with column partition
+        // keys, omit the synthetic HALO_GROUP_ID and key chunks directly by
+        // `[partition_by..., HALO_CHUNK_ID]`. This keeps chunk IDs collision-free
+        // across multiple partitions/workers (`parallel_keyed = true`), preserves
+        // Hash partitioning for single-stage private_chunk aggregates, and lets
+        // HaloFinalizeExec renumber MATCH_NUMBER() in parallel by key.
+        let parallel_keyed = keyed
+            && !self.raw_float_groups
+            && partition_by
+                .iter()
+                .all(|expr| expr.downcast_ref::<Column>().is_some())
+            && partition_by_sort_keys.len() == partition_by.len()
+            && partition_by_sort_keys
+                .iter()
+                .all(|sort| sort.expr.downcast_ref::<Column>().is_some());
         let halo = HaloChunkExec::try_new(
             Arc::clone(&self.bound.layout.input),
             required_input_ordering,
             original_ordering.clone(),
-            partition_by,
+            partition_by.clone(),
             core_rows.get(),
             qualification.max_match_len(),
+            parallel_keyed,
         )?;
         let group_input_index = halo.group_column_index();
         let chunk_input_index = halo.chunk_column_index();
@@ -555,11 +583,18 @@ impl MatchRecognizePatternExec {
         });
         let chunk_input_expr = Arc::new(Column::new(HALO_CHUNK_ID, chunk_input_index))
             as Arc<dyn PhysicalExpr>;
-        let mut private_input_exprs =
-            Vec::with_capacity(1 + usize::from(group_input_expr.is_some()));
-        if let Some(group_input_expr) = &group_input_expr {
-            private_input_exprs.push(Arc::clone(group_input_expr));
-        }
+        let mut private_input_exprs = if parallel_keyed {
+            let mut exprs = Vec::with_capacity(partition_by.len() + 1);
+            exprs.extend(partition_by.iter().cloned());
+            exprs
+        } else {
+            let mut exprs =
+                Vec::with_capacity(1 + usize::from(group_input_expr.is_some()));
+            if let Some(group_input_expr) = &group_input_expr {
+                exprs.push(Arc::clone(group_input_expr));
+            }
+            exprs
+        };
         private_input_exprs.push(Arc::clone(&chunk_input_expr));
         let repartition = RepartitionExec::try_new(
             halo,
@@ -570,9 +605,48 @@ impl MatchRecognizePatternExec {
         )?
         .with_preserve_order();
         let repartition: Arc<dyn ExecutionPlan> = Arc::new(repartition);
+        struct ParallelFinalizePlan {
+            partition_by_sort_keys: Vec<(usize, datafusion::arrow::compute::SortOptions)>,
+            chunk_output_index: usize,
+            drop_columns: Vec<usize>,
+        }
+        let mut parallel_finalize_plan: Option<ParallelFinalizePlan> = None;
         let halo_program = Arc::new(if private_chunk {
             original_program
                 .with_appended_passthrough(&repartition.schema(), chunk_input_index)?
+        } else if needs_match_numbers && parallel_keyed {
+            let orig_passthrough =
+                original_program.output_spec().passthrough_input_indices();
+            let mut extra_input_indices = Vec::new();
+            let mut finalize_sort_keys = Vec::with_capacity(partition_by_sort_keys.len());
+            let mut drop_columns = Vec::new();
+            for sort_expr in &partition_by_sort_keys {
+                let col = sort_expr
+                    .expr
+                    .downcast_ref::<Column>()
+                    .expect("parallel keyed halo checked column partition keys");
+                let output_index = if let Some(pos) =
+                    orig_passthrough.iter().position(|&idx| idx == col.index())
+                {
+                    pos
+                } else {
+                    let out_idx = orig_passthrough.len() + extra_input_indices.len();
+                    extra_input_indices.push(col.index());
+                    drop_columns.push(out_idx);
+                    out_idx
+                };
+                finalize_sort_keys.push((output_index, sort_expr.options));
+            }
+            let chunk_output_index = orig_passthrough.len() + extra_input_indices.len();
+            extra_input_indices.push(chunk_input_index);
+            drop_columns.push(chunk_output_index);
+            parallel_finalize_plan = Some(ParallelFinalizePlan {
+                partition_by_sort_keys: finalize_sort_keys,
+                chunk_output_index,
+                drop_columns,
+            });
+            original_program
+                .with_appended_passthroughs(&repartition.schema(), &extra_input_indices)?
         } else if needs_match_numbers {
             let with_group = match group_input_index {
                 Some(group_input_index) => original_program.with_appended_passthrough(
@@ -621,6 +695,40 @@ impl MatchRecognizePatternExec {
             return Ok(matcher);
         }
         let original_schema = Arc::clone(original_program.output_schema());
+        if let Some(ParallelFinalizePlan {
+            partition_by_sort_keys,
+            chunk_output_index,
+            drop_columns,
+        }) = parallel_finalize_plan
+        {
+            let matcher_schema = matcher.schema();
+            let key_output_exprs = partition_by_sort_keys
+                .iter()
+                .map(|&(idx, _)| {
+                    Arc::new(Column::new(matcher_schema.field(idx).name(), idx))
+                        as Arc<dyn PhysicalExpr>
+                })
+                .collect::<Vec<_>>();
+            let repartition_by_key: Arc<dyn ExecutionPlan> = Arc::new(
+                RepartitionExec::try_new(
+                    matcher,
+                    datafusion::physical_plan::Partitioning::Hash(
+                        key_output_exprs,
+                        output_partitions,
+                    ),
+                )?
+                .with_preserve_order(),
+            );
+            let finalized = HaloFinalizeExec::try_new_parallel_keyed(
+                repartition_by_key,
+                original_schema,
+                partition_by_sort_keys,
+                chunk_output_index,
+                match_number_column,
+                drop_columns,
+            )?;
+            return Ok(Arc::new(finalized));
+        }
         let first_hidden_output_index = original_program
             .output_spec()
             .passthrough_input_indices()
@@ -654,6 +762,10 @@ impl MatchRecognizePatternExec {
 
     pub(crate) fn program(&self) -> &Arc<ExecutableMatchProgram> {
         &self.bound.program
+    }
+
+    pub(crate) fn is_halo(&self) -> bool {
+        self.candidate_start_core_rows.is_some()
     }
 
     pub(in crate::execution) const fn policy(&self) -> PlannedRuntimePolicy {

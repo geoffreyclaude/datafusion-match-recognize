@@ -878,13 +878,20 @@ pub(crate) async fn check_keyed_halo_inexact_statistics(
     });
     let reversed = composite_query
         .replace("PARTITION BY device, shard", "PARTITION BY shard, device");
-    for (query, ordering, composite) in [
-        (query, &["device", "ts"][..], false),
-        (composite_query, &["device", "shard", "ts"][..], true),
-        (reversed.as_str(), &["device", "shard", "ts"][..], true),
+    for (query, ordering, composite, source_partitions) in [
+        (query, &["device", "ts"][..], false, 1),
+        (query, &["device", "ts"][..], false, 2),
+        (composite_query, &["device", "shard", "ts"][..], true, 1),
+        (reversed.as_str(), &["device", "shard", "ts"][..], true, 1),
     ] {
-        let automatic =
-            setup_keyed_halo_context(false, statistics, ordering, 1, false).await?;
+        let automatic = setup_keyed_halo_context(
+            false,
+            statistics,
+            ordering,
+            source_partitions,
+            false,
+        )
+        .await?;
         let automatic_rows = run_query_lines_sorted(
             &automatic,
             query,
@@ -903,13 +910,23 @@ pub(crate) async fn check_keyed_halo_inexact_statistics(
             "inexact source hints should admit the keyed halo route\n{automatic_explain}"
         );
         assert!(
+            automatic_explain.contains("parallel_keyed=true"),
+            "keyed halo should use the parallel keyed route\n{automatic_explain}"
+        );
+        assert!(
             !automatic_explain.contains("SortExec:")
                 && !automatic_explain.contains("HashGroupedOrderExec:"),
             "the keyed source ordering should avoid a physical sort\n{automatic_explain}"
         );
 
-        let ordinary =
-            setup_keyed_halo_context(true, statistics, ordering, 1, false).await?;
+        let ordinary = setup_keyed_halo_context(
+            true,
+            statistics,
+            ordering,
+            source_partitions,
+            false,
+        )
+        .await?;
         let ordinary_rows = run_query_lines_sorted(
             &ordinary,
             query,
@@ -1014,12 +1031,6 @@ pub(crate) async fn check_keyed_halo_ineligible_inputs(
         (
             "missing partition-key prefix",
             setup_keyed_halo_context(false, profitable, &["ts"], 1, true).await?,
-            query,
-        ),
-        (
-            "multiple physical sources",
-            setup_keyed_halo_context(false, profitable, &["device", "ts"], 2, false)
-                .await?,
             query,
         ),
         (

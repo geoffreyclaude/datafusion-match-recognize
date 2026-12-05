@@ -142,8 +142,15 @@ an execution route before reading rows and do not change match semantics.
 
 ## Keyed input
 
-A keyed query also needs bounded input in one physical partition,
-ordered by every partition key and the SQL row ordering.
+A keyed query needs bounded input ordered by every partition key and the SQL
+row ordering. For non-raw-float column partition keys, `HaloChunkExec` and
+`HaloFinalizeExec` run in parallel keyed mode (`Distribution::KeyPartitioned`),
+omitting the synthetic `__mr_halo_group_id` column and identifying chunks
+directly by `(partition_by..., __mr_halo_chunk_id)`. Because each physical
+partition owns complete logical keys, chunk IDs are collision-free across
+partitions and distributed workers, and multi-partition pre-sorted inputs are
+eligible without coalescing to one partition. Programmatic raw-float partition
+keys continue to use the single-partition `__mr_halo_group_id` path.
 
 Planning uses row-count and distinct-count statistics to avoid splitting input
 whose existing keys already provide enough parallel work. These values are
@@ -161,14 +168,24 @@ even when it qualifies.
 
 Read the parallel plan upward from its ordered input. `HaloChunkExec` forms
 the work units, and a hash exchange distributes them to ordinary matchers.
-When output needs global match numbers, an order-preserving merge reunites the
-results before `HaloFinalizeExec` restores the visible output. When a one-row
-aggregate needs the number only to distinguish groups, the planner groups by
-SQL partition keys, the chunk identifier and the chunk-local match number.
-The outer projection drops the private identifiers. Reading the number in a
+When output needs global match numbers, unpartitioned and raw-float keyed plans
+use an order-preserving merge (`SortPreservingMergeExec`) before
+single-partition `HaloFinalizeExec`; parallel keyed plans repartition matched
+rows by `PARTITION BY` keys with order preserved so `HaloFinalizeExec` renumbers
+`MATCH_NUMBER()` per key in parallel without coalescing to one partition. When a
+one-row aggregate needs the number only to distinguish groups, the planner
+groups by SQL partition keys, the chunk identifier and the chunk-local match
+number. Because parallel keyed `HaloChunkExec` omits the synthetic group
+identifier and hashes directly on `(partition_by..., __mr_halo_chunk_id)`, the
+matcher preserves its hash partitioning and the downstream aggregate can run in
+a single stage without a second shuffle. The outer projection drops the
+private identifiers. Reading the number in a
 measure, filter, sort key or final projection still requires global numbering.
 Consumers obtain any required ordering or distribution through DataFusion's
 ordinary physical requirements.
+
+Unpartitioned (and raw-float keyed) plans coalesce chunks through
+`SortPreservingMergeExec`:
 
 ```text
 HaloFinalizeExec: renumber_match_number=true
@@ -180,8 +197,23 @@ HaloFinalizeExec: renumber_match_number=true
             SortExec: expr=[seq@0 ASC NULLS LAST]
 ```
 
-The exchange hashes the private chunk identifier, while
-`SortPreservingMergeExec` orders the completed chunks by that same identifier.
+Parallel keyed plans keep both chunking and finalization hash-partitioned per
+key without coalescing to one partition:
+
+```text
+HaloFinalizeExec: renumber_match_number=true, parallel_keyed=true
+  RepartitionExec: partitioning=Hash([k@0], 4), preserve_order=true, sort_exprs=k@0 ASC NULLS LAST, __mr_halo_chunk_id@1 ASC NULLS LAST, __mr_match_number@2 ASC NULLS LAST
+    MatchRecognizePatternExec: pattern=[COLD WARM], defines=[COLD: Static, WARM: Static], ...
+      RepartitionExec: partitioning=Hash([k@0, __mr_halo_chunk_id@3], 4), preserve_order=true, sort_exprs=k@0 ASC NULLS LAST, __mr_halo_chunk_id@3 ASC NULLS LAST, seq@1 ASC NULLS LAST
+        HaloChunkExec: core_rows=8192, halo_rows=1, parallel_keyed=true
+          RepartitionExec: partitioning=Hash([k@0], 4), preserve_order=true, sort_exprs=k@0 ASC NULLS LAST, seq@1 ASC NULLS LAST
+```
+
+In the unpartitioned plan, the exchange hashes the private chunk identifier,
+while `SortPreservingMergeExec` orders the completed chunks by that same
+identifier. In the parallel keyed plan, the first exchange spreads `(key, chunk)`
+work units across workers, and the second order-preserving exchange routes each
+key's completed chunks back to one `HaloFinalizeExec` lane in chunk order.
 
 The matcher receives the same executable program as ordinary execution, plus
 the core boundary that limits candidate starts. DataFusion schedules the

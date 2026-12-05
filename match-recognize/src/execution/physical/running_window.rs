@@ -1403,7 +1403,7 @@ fn supports_streaming_compaction(dt: &DataType) -> bool {
 
 // `take` copies nested offsets and fixed-width buffers, but byte views still
 // share their old backing buffers. Collect them recursively before retention.
-fn compact_array(array: &ArrayRef) -> Result<ArrayRef> {
+pub(super) fn compact_array(array: &ArrayRef) -> Result<ArrayRef> {
     Ok(match array.data_type() {
         DataType::Utf8View => Arc::new(array.as_string_view().gc()),
         DataType::BinaryView => Arc::new(array.as_binary_view().gc()),

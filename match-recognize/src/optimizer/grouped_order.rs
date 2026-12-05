@@ -20,8 +20,8 @@ use std::sync::Arc;
 use super::rewrite_is_valid;
 use crate::config::MatchRecognizeConfig;
 use crate::execution::physical::{
-    is_match_recognize_exec, match_recognize_grouped_order_rule,
-    running_window::StreamingMatchWindowExec,
+    halo::HaloFinalizeExec, is_halo_exec, is_match_recognize_exec,
+    match_recognize_grouped_order_rule, running_window::StreamingMatchWindowExec,
 };
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, config::ConfigOptions};
@@ -29,6 +29,7 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::projection::update_expr;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, physical_exprs_equal};
+use datafusion::physical_optimizer::sanity_checker::check_input_requirements;
 #[cfg(all(test, feature = "sql"))]
 use datafusion::physical_optimizer::sanity_checker::input_requirements_hold;
 use datafusion::physical_plan::aggregates::{
@@ -43,6 +44,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::windows::BoundedWindowAggExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, LimitBehavior, Partitioning,
 };
@@ -79,6 +81,105 @@ pub(super) fn collapse_roundrobin_window_roundtrip(
             return Ok(Transformed::yes(rebuilt));
         }
         Ok(Transformed::no(node))
+    })?;
+    if transformed.transformed && rewrite_is_valid(&original, &transformed.data) {
+        Ok(transformed.data)
+    } else {
+        Ok(original)
+    }
+}
+
+/// Restore streaming `RepartitionExec(Hash(...), preserve_order=true)` under
+/// Halo pipeline stages (`HaloChunkExec`, Halo-mode `MatchRecognizePatternExec`,
+/// and `HaloFinalizeExec`) and elide any downstream `SortExec` made redundant
+/// once `HaloFinalizeExec` preserves `(partition_by..., MATCH_NUMBER())` order.
+///
+/// DataFusion's `EnforceSorting` strips `preserve_order` on multi-partition
+/// hash shuffles and inserts a blocking `SortExec(preserve_partitioning=true)`
+/// above them when `prefer_existing_sort` is false (the default for bounded
+/// inputs). Replacing `SortExec -> RepartitionExec(Hash(...))` with an
+/// order-preserving hash repartition whenever the child stream already
+/// satisfies every intervening operator's ordering requirement keeps all Halo
+/// stages streaming without sorting.
+pub(super) fn preserve_halo_repartition_order(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let original = Arc::clone(&plan);
+    let transformed = plan.transform_up(|node| {
+        // Once `HaloFinalizeExec` receives order-preserving input (including
+        // `MATCH_NUMBER()`), an outer `SortExec` whose ordering is already
+        // satisfied by the finalized stream becomes redundant.
+        if let Some(sort) = node.downcast_ref::<SortExec>()
+            && sort.fetch().is_none()
+            && (sort.preserve_partitioning()
+                || sort.input().output_partitioning().partition_count() == 1)
+            && sort
+                .input()
+                .equivalence_properties()
+                .ordering_satisfy(sort.expr().clone())?
+            && sort.input().exists(|n| Ok(n.is::<HaloFinalizeExec>()))?
+        {
+            return Ok(Transformed::yes(Arc::clone(sort.input())));
+        }
+        if !is_halo_exec(node.as_ref()) {
+            return Ok(Transformed::no(node));
+        }
+        // Peel order-preserving unary passthroughs (e.g. `ProjectionExec` and
+        // `BoundedWindowAggExec` for `PREV`/`NEXT` navigation) sitting between
+        // `HaloChunkExec` and the enforced `SortExec -> RepartitionExec(Hash)`.
+        let mut wrappers = Vec::new();
+        let mut cur = node.children()[0];
+        while cur.is::<ProjectionExec>() || cur.is::<BoundedWindowAggExec>() {
+            wrappers.push(Arc::clone(cur));
+            cur = cur.children()[0];
+        }
+        let Some(sort) = cur.downcast_ref::<SortExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        if sort.fetch().is_some() {
+            return Ok(Transformed::no(node));
+        }
+        let Some(repart) = sort.input().downcast_ref::<RepartitionExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        if !matches!(repart.partitioning(), Partitioning::Hash(_, _))
+            || repart.preserve_order()
+            || (!sort.preserve_partitioning()
+                && repart.partitioning().partition_count() != 1)
+        {
+            return Ok(Transformed::no(node));
+        }
+        let child = repart.input();
+        if child.output_ordering().is_none()
+            || child.output_partitioning().partition_count() <= 1
+        {
+            return Ok(Transformed::no(node));
+        }
+        let mut rebuilt_child: Arc<dyn ExecutionPlan> = Arc::new(
+            RepartitionExec::try_new(Arc::clone(child), repart.partitioning().clone())?
+                .with_preserve_order(),
+        );
+        for wrapper in wrappers.into_iter().rev() {
+            rebuilt_child = wrapper.replace_children(
+                vec![rebuilt_child],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+            if check_input_requirements(&rebuilt_child).is_err() {
+                return Ok(Transformed::no(node));
+            }
+        }
+        // Validate against the rebuilt Halo operator's own input requirements
+        // rather than `sort.expr()`: `EnforceSorting` defaults unconstrained
+        // PARTITION BY keys to `ASC NULLS LAST`, which would falsely reject
+        // `DESC` or `NULLS FIRST` inputs.
+        let rebuilt = Arc::clone(&node).replace_children(
+            vec![rebuilt_child],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        if check_input_requirements(&rebuilt).is_err() {
+            return Ok(Transformed::no(node));
+        }
+        Ok(Transformed::yes(rebuilt))
     })?;
     if transformed.transformed && rewrite_is_valid(&original, &transformed.data) {
         Ok(transformed.data)
