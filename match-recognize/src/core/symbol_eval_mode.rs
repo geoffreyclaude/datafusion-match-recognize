@@ -22,6 +22,7 @@
 ///
 /// Modes are aligned with the logical match program's dense symbol ordering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum SymbolEvalMode {
     /// Evaluate the predicate before matching and read the resulting `__mr_symbol_*` column.
     #[default]

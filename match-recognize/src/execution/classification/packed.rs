@@ -16,6 +16,8 @@
 //! Packed membership for infallible comparisons over ordered Arrow values.
 
 mod partition_filter;
+#[cfg(feature = "proto")]
+pub(crate) use partition_filter::ClassifiedPartitionFilter;
 
 use super::navigation::{
     StaticAtom, StaticFormula, StaticNavigation, StaticRule, is_strict_comparison,
@@ -41,6 +43,8 @@ pub(crate) struct StaticClassification {
     /// Bound once so preparing packed chunks need not recount formula nodes.
     pub(crate) work_per_row: usize,
     pub(crate) navigation: Option<StaticNavigation>,
+    #[cfg(feature = "proto")]
+    source_rules: Vec<(u64, StaticRule)>,
 }
 
 /// Each input has a mask below its first threshold, and two masks per
@@ -360,8 +364,14 @@ pub(super) use dispatch_primitive;
 /// column, so a SQL NULL input makes every leaf NULL (UNKNOWN) and the whole
 /// formula NULL (membership bit `0`), matching `ColumnThresholds`'s NULL path.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum ColumnPredicate {
-    Compare(Operator, ScalarValue),
+    Compare(
+        #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto::cmp_op"))]
+        Operator,
+        #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto"))]
+        ScalarValue,
+    ),
     And(Box<ColumnPredicate>, Box<ColumnPredicate>),
     Or(Box<ColumnPredicate>, Box<ColumnPredicate>),
 }
@@ -708,10 +718,24 @@ impl StaticClassification {
         Self::indexed_rules(symbols.iter().map(|s| 1 << (s.id.index() - 1)).zip(rules))
     }
 
+    #[cfg(feature = "proto")]
+    pub(crate) fn source_rules(&self) -> &[(u64, StaticRule)] {
+        &self.source_rules
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn from_indexed_rules(rules: Vec<(u64, StaticRule)>) -> Option<Self> {
+        Self::indexed_rules(rules.into_iter())
+    }
+
     fn indexed_rules(rules: impl Iterator<Item = (u64, StaticRule)>) -> Option<Self> {
         let mut groups = BTreeMap::new();
         let mut navigation = StaticNavigation::default();
+        #[cfg(feature = "proto")]
+        let mut source_rules = Vec::new();
         for (bit, rule) in rules {
+            #[cfg(feature = "proto")]
+            source_rules.push((bit, rule.clone()));
             match rule {
                 StaticRule::Literal(input, op, lit) => {
                     Self::supports_comparison(op, &lit).then_some(())?;
@@ -738,6 +762,8 @@ impl StaticClassification {
             literal_bits,
             work_per_row,
             navigation: (!navigation.is_empty()).then_some(navigation),
+            #[cfg(feature = "proto")]
+            source_rules,
         })
     }
 

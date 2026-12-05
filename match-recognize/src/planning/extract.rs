@@ -486,6 +486,7 @@ pub(super) fn find_symbol_in_filter_or_args(
 
 /// Runtime backend selected for a managed aggregate.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Copy)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum ManagedAggregateBackend {
     /// Local managed-accumulator execution using `Box<dyn Accumulator>`.
     /// This is separate from Deferred predicate evaluation; the accumulator is

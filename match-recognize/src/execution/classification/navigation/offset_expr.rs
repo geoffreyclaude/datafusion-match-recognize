@@ -51,6 +51,21 @@ pub(crate) fn fill_offset_default(
 }
 
 impl OffsetExpression {
+    #[cfg(feature = "proto")]
+    pub(crate) fn predicate(&self) -> &Arc<dyn PhysicalExpr> {
+        &self.predicate
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn inputs(&self) -> &[Neighbor] {
+        &self.inputs
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
     pub(crate) fn mark_referenced_input_columns(&self, needed: &mut [bool]) {
         for neighbor in &self.inputs {
             if let Some(slot) = needed.get_mut(neighbor.column) {

@@ -66,6 +66,7 @@ pub const MAX_VM_NAV_D128_VALUES: usize = MAX_NAV_SLOTS / 2 + MAX_PREV_BUFFERS /
 ///
 /// Tier selection happens during state-update assembly based on `NavigationLayout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum VmTier {
     /// No navigation — candidates allocate no navigation frame.
     Compact,
@@ -89,6 +90,7 @@ impl fmt::Display for VmTier {
 /// - Int64/UInt64/Float32/Float64: 1 slot (up to 64 bits)
 /// - Decimal128: 2 slots (128 bits)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum SlotValueType {
     /// Signed integer or temporal coefficient - uses 1 slot.
     #[default]
@@ -128,6 +130,7 @@ impl SlotValueType {
 /// its input type, and MAX starts at the smallest value under the type's total
 /// comparison order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum AggregateKind {
     /// COUNT(*) or SUM(col) - initialize to 0
     #[default]
@@ -167,6 +170,11 @@ impl AggregateKind {
 /// For multi-register types (Decimal128), `slot_count > 1` and the aggregate
 /// spans consecutive registers starting at `start_slot`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct SlotInfo {
     /// Starting register slot index.
     pub start_slot: usize,
@@ -256,6 +264,7 @@ pub const MAX_PREV_BUFFERS: usize = 16;
 /// navigation uses Accumulator state instead of introducing a VM navigation
 /// domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum NavigationValueDomain {
     /// Boolean, numeric, or temporal value stored in one word.
     Primitive,
@@ -277,6 +286,11 @@ impl NavigationValueDomain {
 
 /// Information about a navigation slot (FIRST/LAST/PREV with depth=1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct NavSlotInfo {
     /// Symbol index this slot tracks, or `None` when it tracks every symbol.
     pub symbol_idx: Option<usize>,
@@ -290,6 +304,11 @@ pub struct NavSlotInfo {
 
 /// Information about a PREV buffer (depth > 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct PrevBufferInfo {
     /// Symbol index this buffer tracks, or `None` when it tracks every symbol.
     pub symbol_idx: Option<usize>,
@@ -308,6 +327,11 @@ pub struct PrevBufferInfo {
 /// Tracks which navigation slots and PREV buffers are used and provides
 /// metadata for value extraction at execution time.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct NavigationLayout {
     /// Number of FIRST/LAST/PREV(depth=1) slots used.
     pub num_nav_slots: usize,
@@ -373,6 +397,7 @@ impl NavigationLayout {
 
 /// Denominator convention for an exact online statistical state projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum StatisticalPopulation {
     /// Divide by one fewer than the number of non-NULL inputs.
     Sample,
@@ -382,6 +407,7 @@ pub enum StatisticalPopulation {
 
 /// Result projected from a shared `(mean, M2, count)` state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum VarianceProjection {
     /// Return variance using the selected denominator convention.
     Variance(StatisticalPopulation),
@@ -398,6 +424,7 @@ pub enum VarianceProjection {
 /// only when the requested navigation position does not exist. A position that
 /// exists and contains SQL `NULL` remains null.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum StateCellSource<Column, Register, Navigation> {
     /// Plain FIRST proved to read the first physical row of every candidate.
     /// The retained input owns the value; no aggregate state is allocated.
@@ -443,17 +470,24 @@ pub type AggregateValueSource =
 
 /// A navigation location, its packed domain, and its missing-history default.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct NavigationSource<Location> {
     /// Resolved once when binding the consumer.
     pub location: Location,
     /// Packed value representation.
     pub domain: NavigationValueDomain,
     /// Used only for missing history, never for a stored SQL NULL.
+    #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto"))]
     pub default_value: Option<ScalarValue>,
 }
 
 /// Location of a managed navigation read in the layout's packed history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum NavigationLocation {
     /// First accepted row for the symbol.
     First(usize),
@@ -480,6 +514,7 @@ pub struct NavigationInput<'a> {
 
 /// One accepted row's update to an aggregate, in managed aggregate order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum RegisterWriter {
     /// COUNT(*), or COUNT(input) when its validity bitmap is required.
     Count {

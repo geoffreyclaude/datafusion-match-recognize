@@ -1862,6 +1862,29 @@ fn running_window_wrap_cow_borrows_when_no_match_window_present() -> Result<()> 
     let wrapped = super::super::running_window::wrap_cow(Cow::Borrowed(&plain))?;
     assert!(matches!(wrapped, Cow::Borrowed(_)));
 
+    // Plain non-MATCH_RECOGNIZE queries whose columns happen to be named
+    // `__mr_match_number` must not be wrapped in `MatchWindow`.
+    let plain_with_mn =
+        LogicalPlanBuilder::values(vec![vec![lit(1_i64), lit(1_i64), lit(10_i64)]])?
+            .project(vec![
+                col("column1").alias(MatchMetadataColumn::MatchNumber.as_ref()),
+                col("column2").alias(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
+                col("column3").alias("a"),
+            ])?
+            .window(vec![match_window_expr(
+                WindowFunctionDefinition::AggregateUDF(
+                    datafusion::functions_aggregate::sum::sum_udaf(),
+                ),
+                vec![col("a")],
+                WindowFrameBound::CurrentRow,
+                None,
+                "sum_a",
+            )])?
+            .build()?;
+    let wrapped_plain_mn =
+        super::super::running_window::wrap_cow(Cow::Borrowed(&plain_with_mn))?;
+    assert!(matches!(wrapped_plain_mn, Cow::Borrowed(_)));
+
     let matcher = single_symbol_window_matcher(
         &[&[1, 10]],
         &["a"],
@@ -1879,12 +1902,40 @@ fn running_window_wrap_cow_borrows_when_no_match_window_present() -> Result<()> 
         Some(col(MatchMetadataColumn::Classifier.as_ref()).is_not_null()),
         "sum_a",
     );
-    let windowed = LogicalPlanBuilder::from(matcher)
-        .window(vec![sum_a])?
+    let windowed = LogicalPlanBuilder::from(matcher.clone())
+        .window(vec![sum_a.clone()])?
         .build()?;
     let wrapped_window =
         super::super::running_window::wrap_cow(Cow::Borrowed(&windowed))?;
     assert!(matches!(wrapped_window, Cow::Owned(_)));
+
+    // Windows above `PhysicalMatchOutput` (inserted by `finalize_match_output` /
+    // `attach_limit_bounds` before `wrap_cow`) must also be wrapped in `MatchWindow`.
+    let LogicalPlan::Extension(ext) = matcher else {
+        panic!("expected MatchRecognize extension");
+    };
+    let mr = ext
+        .node
+        .as_any()
+        .downcast_ref::<MatchRecognize>()
+        .expect("MatchRecognize node")
+        .clone();
+    let wrapped_mr = LogicalPlan::Extension(Extension {
+        node: Arc::new(private_groups::PhysicalMatchOutput::try_new(mr)?),
+    });
+    let windowed_wrapped = LogicalPlanBuilder::from(wrapped_mr)
+        .window(vec![sum_a])?
+        .build()?;
+    let wrapped_pmo =
+        super::super::running_window::wrap_cow(Cow::Borrowed(&windowed_wrapped))?;
+    assert!(matches!(wrapped_pmo, Cow::Owned(_)));
+    assert!(wrapped_pmo.exists(|node| {
+        Ok(matches!(
+            node,
+            LogicalPlan::Extension(ext)
+                if ext.node.as_any().is::<super::super::running_window::MatchWindow>()
+        ))
+    })?);
     Ok(())
 }
 

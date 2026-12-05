@@ -206,16 +206,22 @@ pub(crate) struct ExecutableReduction {
 /// `NULL` when `None`) if the anchor is absent or the shifted coordinate falls
 /// outside the SQL partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub(crate) struct ExecutableEdge {
     pub(crate) input_column: usize,
     pub(crate) last: bool,
     pub(crate) logical_offset: usize,
     pub(crate) physical_shift: i64,
+    #[cfg_attr(feature = "proto", serde(with = "crate::proto::serde_proto"))]
     pub(crate) default_value: Option<datafusion::common::ScalarValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SelectedValue {
+pub(crate) enum SelectedValue {
     Count,
     Edge(ExecutableEdge),
     Reduction(ExecutableReduction),
@@ -316,6 +322,11 @@ impl ExecutableDirectCountSummary {
             SelectedValue::Edge(edge) => Some(edge),
             _ => None,
         }
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) const fn value(&self) -> &SelectedValue {
+        &self.value
     }
 
     pub(crate) fn new_metadata(

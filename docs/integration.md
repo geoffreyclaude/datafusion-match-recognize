@@ -64,10 +64,19 @@ SQL support and the relation planner for `MATCH_RECOGNIZE`. Disable default
 features when your application constructs plans without SQL, and include
 `features = ["sql"]` if it also accepts SQL text.
 
+Enable `proto` to serialize and deserialize `MATCH_RECOGNIZE` and
+`HashGroupedOrderExec` physical plans via DataFusion's `ProtoDecoderRegistry`
+(for example with a distributed planner). Like `datafusion-proto`, the codecs
+follow a **trusted-encoder** model for internal coordinator-to-worker plan
+transport rather than an adversarial untrusted-input boundary. They use
+pure-Rust `prost` envelopes over DataFusion's protobuf types (with crate-private
+JSON IR specs for complex matcher state) and do not require `protoc`, extra
+crates beyond DataFusion's own dependencies, or SQL parser dependencies.
+
 Enable `substrait` independently to exchange plans using the package's
 Substrait extension. Its pinned upstream dependency enables DataFusion SQL
 transitively, while the crate's relation planner still requires `sql`.
-With both adapter features disabled, the dependency graph has no SQL parser.
+With both `sql` and `substrait` disabled, the dependency graph has no SQL parser.
 [Cargo features](../match-recognize/README.md#cargo-features)
 
 ## Install the extension once
@@ -124,6 +133,94 @@ The normal installer and `advanced::configure_builder` append the extension's
 physical optimizer rule. When preserving a custom query planner, also append
 `advanced::physical_optimizer_rule()` with the builder's
 `with_physical_optimizer_rule` method, as in that example.
+
+## Run with a distributed planner
+
+Enable the optional `proto` feature (`features = ["sql", "proto"]`, or
+`features = ["proto"]` without SQL) to exchange physical plans across workers
+using DataFusion's `ProtoDecoderRegistry`:
+
+- **Coordinator setup:** call `advanced::configure_builder(builder)` *before*
+  attaching any outer query-planner wrapper (such as `datafusion-distributed`'s
+  `.with_distributed_planner()`), because `configure_builder` replaces the
+  builder's query planner. Propagate `MatchRecognizeConfig` as a session
+  `ConfigExtension` if your runtime forwards extensions to workers, build the
+  state, call `advanced::register_state(&mut state)?` (which also registers all
+  `MATCH_RECOGNIZE` and `HashGroupedOrderExec` protobuf decoders), construct
+  the `SessionContext`, and call `advanced::register_optimizer_rules(&ctx)`.
+- **Worker setup:** on execution-only workers that decode and execute physical
+  plans without parsing SQL, restore any propagated `MatchRecognizeConfig` on
+  the builder, build `SessionState`, and call
+  `advanced::register_worker_state(&mut state)?`. It preserves any already
+  installed `MatchRecognizeConfig` (inserting defaults only when absent),
+  registers all protobuf decoders, and registers the extension's scalar,
+  window, and aggregate functions. If workers enforce stricter local
+  `limits.*` caps than coordinators, re-apply those caps after restoring
+  coordinator headers.
+- **Custom decoder registration:** callers managing `SessionConfig` directly
+  can register only the protobuf decoders via `proto::register_session_proto`
+  or `proto::register_proto` in
+  [`match-recognize/src/proto/mod.rs`](../match-recognize/src/proto/mod.rs).
+- **Single-partition and unshuffled leaf guard (`datafusion-distributed`):**
+  when a leaf scan has 1 partition (for example, a single Parquet file with
+  multiple row groups), DataFusion's local `EnforceDistribution` omits
+  `CoalescePartitionsExec` / `RepartitionExec(Hash)` beneath operators that
+  require `SinglePartition` (unpartitioned `MatchRecognizePatternExec`,
+  `HaloChunkExec`, `HaloFinalizeExec`) or `KeyPartitioned`. If a distributed
+  planner scales that leaf scan across multiple tasks within the same stage,
+  it splits rows across workers without shuffling or coalescing first. Pin
+  such stages to one task with a `DesiredTaskCountHandler` (carving out
+  broadcast build children — `BroadcastExec`, `NetworkBroadcastExec`, or a
+  fetch-free `CoalescePartitionsExec` directly wrapping one — so broadcast
+  joins keep multi-task parallelism and remain compatible with multi-task
+  probe stages):
+
+  ```rust
+  use datafusion::physical_expr::Partitioning;
+  use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+  use datafusion::physical_plan::{Distribution, ExecutionPlan, ExecutionPlanProperties};
+  use datafusion_distributed::{
+      BroadcastExec, DesiredTaskCountEvent, DesiredTaskCountEventResponse,
+      NetworkBroadcastExec,
+  };
+
+  fn is_broadcast_child(child: &dyn ExecutionPlan) -> bool {
+      if child.is::<BroadcastExec>() || child.is::<NetworkBroadcastExec>() {
+          return true;
+      }
+      child
+          .downcast_ref::<CoalescePartitionsExec>()
+          .is_some_and(|coalesce| {
+              coalesce.fetch().is_none()
+                  && (coalesce.input().is::<BroadcastExec>()
+                      || coalesce.input().is::<NetworkBroadcastExec>())
+          })
+  }
+
+  fn distribution_task_count_guard(
+      ev: DesiredTaskCountEvent<'_>,
+  ) -> Option<datafusion::error::Result<DesiredTaskCountEventResponse>> {
+      let reqs = ev.plan.input_distribution_requirements();
+      let needs_single_task = reqs
+          .per_child_distributions()
+          .zip(ev.plan.children())
+          .any(|(dist, child)| match dist {
+              Distribution::SinglePartition => !is_broadcast_child(child.as_ref()),
+              Distribution::KeyPartitioned(_) => {
+                  !matches!(child.output_partitioning(), Partitioning::Hash(_, _))
+              }
+              Distribution::UnspecifiedDistribution => false,
+              #[allow(deprecated)]
+              Distribution::HashPartitioned(_) => {
+                  !matches!(child.output_partitioning(), Partitioning::Hash(_, _))
+              }
+          });
+      needs_single_task.then(|| Ok(DesiredTaskCountEventResponse::exactly_one()))
+  }
+  ```
+
+  Attach it on the coordinator builder via
+  `.with_distributed_desired_task_count_handler(distribution_task_count_guard)`.
 
 ## Diagnose integration failures
 

@@ -22,6 +22,8 @@ pub(crate) use navigation::{
     NavigationInput, Neighbor, OffsetColumns, OffsetExpression, StaticAtom,
     StaticFormula, StaticRule, fill_offset_default, is_strict_comparison,
 };
+#[cfg(feature = "proto")]
+pub(crate) use packed::ClassifiedPartitionFilter;
 pub(crate) use packed::{ColumnPredicate, StaticClassification};
 /// Maximum rows per packed classification pass.
 pub(crate) const PACKED_CLASSIFY_CHUNK_ROWS: usize = 512;
@@ -37,7 +39,8 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
 use std::sync::Arc;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum PredicateValidity {
     #[default]
     NonNull,
@@ -47,7 +50,12 @@ pub(crate) enum PredicateValidity {
     NullBit(u64),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
+#[cfg_attr(
+    feature = "proto",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub(crate) struct ClassifiedPredicate {
     pub(crate) bit: u64,
     pub(crate) passthrough: bool,

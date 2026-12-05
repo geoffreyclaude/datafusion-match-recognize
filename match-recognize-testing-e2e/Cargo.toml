@@ -27,6 +27,7 @@ publish = false
 [dependencies]
 # Internal
 datafusion-match-recognize = { workspace = true, default-features = false, features = [
+    "proto",
     "sql",
     "substrait",
     "test-support",
@@ -45,8 +46,16 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 indicatif = "0.18"
 
 [dev-dependencies]
+async-trait = { workspace = true }
+datafusion-distributed = "6.0.0"
 datafusion-hash-grouped-order = { workspace = true }
+futures = { workspace = true }
+hyper-util = "0.1"
 tempfile = "3.17"
+tokio-stream = { version = "0.1", features = ["sync"] }
+tonic = { version = "0.14", features = ["transport"] }
+tower = "0.5"
+url = "2"
 
 [[test]]
 name = "sqltests"

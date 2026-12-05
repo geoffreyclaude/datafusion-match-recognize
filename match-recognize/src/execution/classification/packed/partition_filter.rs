@@ -23,10 +23,37 @@ use datafusion_hash_grouped_order::PartitionMaskExtractor;
 use std::sync::Arc;
 
 #[derive(Debug)]
-struct ClassifiedPartitionFilter<const ANY: bool> {
+pub(crate) struct ClassifiedPartitionFilter<const ANY: bool> {
     classifier: Arc<StaticClassification>,
     required: u64,
     alternatives: u64,
+}
+
+#[cfg(feature = "proto")]
+impl<const ANY: bool> ClassifiedPartitionFilter<ANY> {
+    pub(crate) fn classifier(&self) -> &Arc<StaticClassification> {
+        &self.classifier
+    }
+
+    pub(crate) const fn required(&self) -> u64 {
+        self.required
+    }
+
+    pub(crate) const fn alternatives(&self) -> u64 {
+        self.alternatives
+    }
+
+    pub(crate) fn from_proto_parts(
+        classifier: Arc<StaticClassification>,
+        required: u64,
+        alternatives: u64,
+    ) -> Self {
+        Self {
+            classifier,
+            required,
+            alternatives,
+        }
+    }
 }
 
 impl StaticClassification {
@@ -133,5 +160,15 @@ impl<const ANY: bool> PartitionMaskExtractor for ClassifiedPartitionFilter<ANY> 
             summary.push_str(&format!(" (any_of=0x{:x})", self.alternatives));
         }
         summary
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_hash_grouped_order::proto::EncodedPartitionMaskExtractor>>
+    {
+        crate::proto::classification::encode_classified_partition_filter(self, ctx)
+            .map(Some)
     }
 }

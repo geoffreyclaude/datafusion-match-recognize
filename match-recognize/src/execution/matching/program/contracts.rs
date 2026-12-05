@@ -452,6 +452,16 @@ impl SymbolProgramTable {
     pub(crate) fn into_parts(self) -> (Vec<SymbolProgram>, RegisterLayout) {
         (self.slots, self.register_layout)
     }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn slots(&self) -> &[SymbolProgram] {
+        &self.slots
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn register_layout(&self) -> &RegisterLayout {
+        &self.register_layout
+    }
 }
 
 #[cfg(test)]

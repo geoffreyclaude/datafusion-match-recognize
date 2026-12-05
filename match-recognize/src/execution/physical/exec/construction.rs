@@ -54,11 +54,11 @@ pub(crate) struct PreparedPattern {
 /// Child plan and derived DataFusion properties stored by the physical node.
 #[derive(Debug, Clone)]
 pub(crate) struct MatchPlanLayout {
-    pub(super) input: Arc<dyn ExecutionPlan>,
+    pub(crate) input: Arc<dyn ExecutionPlan>,
     pub(super) grouped_input: bool,
-    pub(super) bypass_never_ordering: bool,
-    pub(super) partition_by: Vec<Arc<dyn PhysicalExpr>>,
-    pub(super) order_by: Option<LexOrdering>,
+    pub(crate) bypass_never_ordering: bool,
+    pub(crate) partition_by: Vec<Arc<dyn PhysicalExpr>>,
+    pub(crate) order_by: Option<LexOrdering>,
     pub(super) cache: Arc<datafusion::physical_plan::execution_plan::PlanProperties>,
     pub(super) maintains_input_order: bool,
     pub(super) ordered_partition_by_indices: Vec<usize>,
@@ -214,7 +214,7 @@ impl MatchPlanLayout {
         Self::try_new_with_bypass(input, partition_by, order_by, program, true)
     }
 
-    pub(super) fn try_new_with_bypass(
+    pub(crate) fn try_new_with_bypass(
         input: Arc<dyn ExecutionPlan>,
         partition_by: Vec<Arc<dyn PhysicalExpr>>,
         order_by: Option<LexOrdering>,
