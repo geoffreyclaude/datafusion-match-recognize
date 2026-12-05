@@ -32,6 +32,8 @@ use crate::execution::physical::halo::HALO_CHUNK_ID;
 pub(super) struct PhysicalMatchOutput {
     pub(super) matcher: MatchRecognize,
     schema: DFSchemaRef,
+    pub(super) private_chunk: bool,
+    pub(super) limit_bound: Option<usize>,
 }
 
 impl PhysicalMatchOutput {
@@ -49,7 +51,22 @@ impl PhysicalMatchOutput {
             fields,
             matcher.schema().metadata().clone(),
         )?);
-        Ok(Self { matcher, schema })
+        Ok(Self {
+            matcher,
+            schema,
+            private_chunk: true,
+            limit_bound: None,
+        })
+    }
+
+    pub(super) fn with_limit_bound(matcher: MatchRecognize, limit_bound: usize) -> Self {
+        let schema = Arc::clone(matcher.schema());
+        Self {
+            matcher,
+            schema,
+            private_chunk: false,
+            limit_bound: Some(limit_bound),
+        }
     }
 }
 
@@ -89,7 +106,19 @@ impl UserDefinedLogicalNodeCore for PhysicalMatchOutput {
         exprs: Vec<Expr>,
         inputs: Vec<LogicalPlan>,
     ) -> Result<Self> {
-        Self::try_new(self.matcher.with_exprs_and_inputs(exprs, inputs)?)
+        let matcher = self.matcher.with_exprs_and_inputs(exprs, inputs)?;
+        if self.private_chunk {
+            let mut out = Self::try_new(matcher)?;
+            out.limit_bound = self.limit_bound;
+            Ok(out)
+        } else {
+            Ok(Self {
+                schema: Arc::clone(matcher.schema()),
+                matcher,
+                private_chunk: false,
+                limit_bound: self.limit_bound,
+            })
+        }
     }
 }
 

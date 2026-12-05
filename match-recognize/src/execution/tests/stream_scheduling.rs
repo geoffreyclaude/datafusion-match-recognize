@@ -377,6 +377,7 @@ fn execute_test_stream(
         candidate_start_core_rows: None,
         output_batch_size: options.output_batch_size,
         flush_threshold: options.flush_threshold,
+        fetch: None,
         config: options.config,
         metrics_set: ExecutionPlanMetricsSet::new(),
         task_context,

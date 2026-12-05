@@ -25,8 +25,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DataFusionError, Result};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::logical_expr::{
-    Aggregate, Expr, ExprSchemable, Extension, LogicalPlan, Projection, col,
-    expr::physical_name, physical_planning_context::PhysicalPlanningContext,
+    Aggregate, Expr, ExprSchemable, Extension, FetchType, Limit, LogicalPlan, Projection,
+    SkipType, UserDefinedLogicalNodeCore, col, expr::physical_name,
+    physical_planning_context::PhysicalPlanningContext,
 };
 use datafusion::physical_expr::aggregate::LoweredAggregateBuilder;
 use datafusion::physical_expr::expressions::Column as PhysicalColumn;
@@ -685,6 +686,88 @@ fn finalize_match_output(
     Ok(Cow::Owned(rewritten.data))
 }
 
+fn input_statistics(
+    input: &dyn ExecutionPlan,
+    session: &dyn Session,
+) -> Option<Arc<datafusion::common::Statistics>> {
+    let context = session
+        .statistics_registry()
+        .cloned()
+        .map(StatisticsContext::new_with_registry)
+        .unwrap_or_default();
+    context.compute(input, &StatisticsArgs::new()).ok()
+}
+
+fn propagate_limit_bound(limit: &Limit, outer: Option<usize>) -> Result<Option<usize>> {
+    let SkipType::Literal(skip) = limit.get_skip_type()? else {
+        return Ok(None);
+    };
+    match limit.get_fetch_type()? {
+        FetchType::Literal(Some(fetch)) => {
+            let effective_fetch = outer.map_or(fetch, |o| o.min(fetch));
+            if effective_fetch == 0 {
+                Ok(Some(0))
+            } else {
+                Ok(Some(skip.saturating_add(effective_fetch)))
+            }
+        }
+        FetchType::Literal(None) => {
+            Ok(outer.map(|o| if o == 0 { 0 } else { skip.saturating_add(o) }))
+        }
+        FetchType::UnsupportedExpr => Ok(None),
+    }
+}
+
+/// Propagate an exact `skip + fetch` bound from a `LogicalPlan::Limit` through
+/// strictly 1-to-1 passthrough operators (`Projection`, `SubqueryAlias`) to an
+/// underlying `MatchRecognize` node so physical planning can skip Halo chunking
+/// when the query needs at most `core_rows` output rows.
+fn attach_limit_bounds(plan: Cow<'_, LogicalPlan>) -> Result<Cow<'_, LogicalPlan>> {
+    if !plan.exists(|node| Ok(matches!(node, LogicalPlan::Limit(_))))? {
+        return Ok(plan);
+    }
+    fn walk(plan: LogicalPlan, outer_bound: Option<usize>) -> Result<LogicalPlan> {
+        use private_groups::PhysicalMatchOutput;
+        match plan {
+            LogicalPlan::Limit(mut limit) => {
+                let inner_bound = propagate_limit_bound(&limit, outer_bound)?;
+                let input = Arc::unwrap_or_clone(limit.input);
+                limit.input = Arc::new(walk(input, inner_bound)?);
+                Ok(LogicalPlan::Limit(limit))
+            }
+            LogicalPlan::Projection(mut proj) => {
+                let input = Arc::unwrap_or_clone(proj.input);
+                proj.input = Arc::new(walk(input, outer_bound)?);
+                Ok(LogicalPlan::Projection(proj))
+            }
+            LogicalPlan::SubqueryAlias(mut alias) => {
+                let input = Arc::unwrap_or_clone(alias.input);
+                alias.input = Arc::new(walk(input, outer_bound)?);
+                Ok(LogicalPlan::SubqueryAlias(alias))
+            }
+            LogicalPlan::Extension(ext) if outer_bound.is_some() => {
+                let bound = outer_bound.unwrap();
+                if let Some(mr) = ext.node.as_any().downcast_ref::<MatchRecognize>()
+                    && mr.grouped_output_plan()?.is_none()
+                {
+                    let input = walk(mr.input().clone(), None)?;
+                    let mr = mr.with_exprs_and_inputs(mr.expressions(), vec![input])?;
+                    return Ok(LogicalPlan::Extension(Extension {
+                        node: Arc::new(PhysicalMatchOutput::with_limit_bound(mr, bound)),
+                    }));
+                }
+                LogicalPlan::Extension(ext)
+                    .map_children(|child| Ok(Transformed::yes(walk(child, None)?)))
+                    .map(|t| t.data)
+            }
+            other => other
+                .map_children(|child| Ok(Transformed::yes(walk(child, None)?)))
+                .map(|t| t.data),
+        }
+    }
+    Ok(Cow::Owned(walk(plan.into_owned(), None)?))
+}
+
 #[async_trait]
 impl QueryPlanner for MatchRecognizeQueryPlanner {
     async fn create_physical_plan(
@@ -701,6 +784,7 @@ impl QueryPlanner for MatchRecognizeQueryPlanner {
                 .get::<MatchRecognizeConfig>()
                 .is_some_and(|mr| mr.diagnostics.disable_parallel_no_partition);
         let plan = finalize_match_output(logical_plan, parallel)?;
+        let plan = attach_limit_bounds(plan)?;
         let plan = super::running_window::wrap_cow(plan)?;
         self.default_planner
             .create_physical_plan(plan.as_ref(), session_state)
@@ -716,11 +800,11 @@ pub(crate) fn plan_match_recognize_extension(
     planning_ctx: &PhysicalPlanningContext,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     use private_groups::PhysicalMatchOutput;
-    let (mr, private_chunk) =
+    let (mr, private_chunk, limit_bound) =
         if let Some(inline) = node.as_any().downcast_ref::<PhysicalMatchOutput>() {
-            (&inline.matcher, true)
+            (&inline.matcher, inline.private_chunk, inline.limit_bound)
         } else if let Some(mr) = node.as_any().downcast_ref::<MatchRecognize>() {
-            (mr, false)
+            (mr, false, None)
         } else {
             return Ok(None);
         };
@@ -766,23 +850,33 @@ pub(crate) fn plan_match_recognize_extension(
         let configured_core_rows = NonZeroUsize::new(mr_config.scheduler.parallel_no_partition_min_rows_per_task)
             .ok_or_else(|| DataFusionError::Configuration(
                 "match_recognize.scheduler.parallel_no_partition_min_rows_per_task must be greater than zero for physical halo execution".into()))?;
+        let workers = session_state
+            .config_options()
+            .execution
+            .target_partitions
+            .max(1);
         let core_rows = NonZeroUsize::new(
             configured_core_rows
                 .get()
                 .max(qualification.max_match_len()),
         )
         .expect("positive halo extent");
-        let workers = session_state.config_options().execution.target_partitions;
-        let profitable = if unpartitioned {
-            unpartitioned_halo_is_profitable(
-                &pattern_exec,
-                core_rows,
-                workers,
-                session_state,
-            )
-        } else {
-            keyed_halo_is_profitable(&pattern_exec, core_rows, workers, session_state)
-        };
+        // Skip Halo when a direct `LIMIT` needs at most `core_rows` output rows:
+        // `HaloChunkExec` buffers `core_rows + halo_rows` per partition before
+        // emitting chunk 0, whereas ordinary streaming matching stops early via
+        // pushed-down `fetch`.
+        let bounded_by_limit = limit_bound.is_some_and(|bound| bound <= core_rows.get());
+        let profitable = !bounded_by_limit
+            && if unpartitioned {
+                unpartitioned_halo_is_profitable(
+                    &pattern_exec,
+                    core_rows,
+                    workers,
+                    session_state,
+                )
+            } else {
+                keyed_halo_is_profitable(&pattern_exec, core_rows, workers, session_state)
+            };
         if profitable {
             // Halo appends private grouping columns to its transport schema.
             // Keep derived slots in that schema, and leave SQL windows before
@@ -826,12 +920,7 @@ fn unpartitioned_halo_is_profitable(
     if input.boundedness() != Boundedness::Bounded {
         return true;
     }
-    let context = session
-        .statistics_registry()
-        .cloned()
-        .map(StatisticsContext::new_with_registry)
-        .unwrap_or_default();
-    let Ok(statistics) = context.compute(input.as_ref(), &StatisticsArgs::new()) else {
+    let Some(statistics) = input_statistics(input.as_ref(), session) else {
         return true;
     };
     let datafusion::common::stats::Precision::Exact(rows) = statistics.num_rows else {
@@ -877,12 +966,7 @@ fn keyed_halo_is_profitable(
     {
         return false;
     }
-    let context = session
-        .statistics_registry()
-        .cloned()
-        .map(StatisticsContext::new_with_registry)
-        .unwrap_or_default();
-    let Ok(statistics) = context.compute(input.as_ref(), &StatisticsArgs::new()) else {
+    let Some(statistics) = input_statistics(input.as_ref(), session) else {
         return false;
     };
     let Some(rows) = statistics.num_rows.get_value().copied() else {

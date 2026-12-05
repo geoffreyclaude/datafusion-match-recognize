@@ -283,6 +283,7 @@ fn observed_stream(
             candidate_start_core_rows: None,
             output_batch_size: None,
             flush_threshold: threshold,
+            fetch: None,
             config,
             metrics_set: metrics.clone(),
             task_context: context,

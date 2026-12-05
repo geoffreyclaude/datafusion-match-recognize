@@ -706,12 +706,15 @@ async fn partition_key_limit_does_not_truncate_matcher_input() -> TestResult<()>
             let display = datafusion::physical_plan::displayable(plan.as_ref())
                 .indent(true)
                 .to_string();
-            let (limit_side, matcher_input) = display
+            let (above_matcher, matcher_and_input) = display
                 .split_once("MatchRecognizePatternExec:")
                 .expect("physical plan should include a MatchRecognizePatternExec");
+            let (matcher_line, matcher_input) = matcher_and_input
+                .split_once('\n')
+                .unwrap_or((matcher_and_input, ""));
             assert!(
-                limit_side.contains("fetch=3"),
-                "outer LIMIT should remain above the matcher with {target_partitions} target partitions\n{display}"
+                above_matcher.contains("fetch=3") || matcher_line.contains("fetch=3"),
+                "outer LIMIT should remain above or on the matcher with {target_partitions} target partitions\n{display}"
             );
             let expected_input = match child_fetch {
                 Some(fetch) => {
@@ -731,12 +734,15 @@ async fn partition_key_limit_does_not_truncate_matcher_input() -> TestResult<()>
 
 #[tokio::test(flavor = "multi_thread")]
 async fn repeated_physical_optimization_keeps_fetch_above_matcher() -> TestResult<()> {
+    use datafusion::physical_plan::ExecutionPlanProperties;
+
     let ctx = setup_context(8192, 4, StrategyConfig::Default).await?;
     let plan = ctx
         .sql(PARTITION_KEY_LIMIT_QUERY)
         .await?
         .create_physical_plan()
         .await?;
+    let initial_partitions = plan.output_partitioning().partition_count();
     let state = ctx.state();
     let plan = DefaultPhysicalPlanner::default().optimize_physical_plan(
         plan,
@@ -747,12 +753,20 @@ async fn repeated_physical_optimization_keeps_fetch_above_matcher() -> TestResul
         "{}",
         datafusion::physical_plan::displayable(plan.as_ref()).indent(true)
     );
-    let (_, matcher_input) = display
+    let (_, matcher_and_input) = display
         .split_once("MatchRecognizePatternExec:")
         .expect("reoptimized plan should retain its matcher");
+    let (_, matcher_input) = matcher_and_input
+        .split_once('\n')
+        .unwrap_or((matcher_and_input, ""));
     assert!(
         !matcher_input.contains("fetch="),
         "reoptimization must not recreate an input fetch\n{display}"
+    );
+    assert_eq!(
+        plan.output_partitioning().partition_count(),
+        initial_partitions,
+        "reoptimization must not fan out a fetched matcher\n{display}"
     );
 
     let output = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;

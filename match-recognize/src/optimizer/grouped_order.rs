@@ -323,11 +323,15 @@ fn rewrite(
     let child_in_matcher_input = in_matcher_input || is_matcher;
     let required = plan.required_input_ordering();
     let preserved = plan.maintains_input_order();
-    let observes_limit = plan.fetch().is_some()
-        || matches!(
-            plan.limit_behavior(),
-            LimitBehavior::Limit { skip, fetch } if skip > 0 || fetch.is_some()
-        );
+    // Only single-partition limits observe a deterministic key order; multi-partition
+    // per-partition `fetch` beneath an unordered CoalescePartitionsExec must not force
+    // an upfront O(G log G) key sort in HashGroupedOrderExec.
+    let observes_limit = plan.output_partitioning().partition_count() <= 1
+        && (plan.fetch().is_some()
+            || matches!(
+                plan.limit_behavior(),
+                LimitBehavior::Limit { skip, fetch } if skip > 0 || fetch.is_some()
+            ));
     let union_ordered = plan.is::<UnionExec>() && plan.output_ordering().is_some();
     let replacements = children
         .into_iter()
@@ -371,7 +375,11 @@ fn rewrite(
         return Ok(smw.with_unordered_grouped()?);
     }
     if is_matcher {
-        let rule = if keep { ordered } else { unordered };
+        let rule = if keep || observes_limit {
+            ordered
+        } else {
+            unordered
+        };
         if let Some(projected) = through_alias_projection(&plan)? {
             let rewritten = rule.rewrite_node(projected)?;
             if rewritten.transformed {
