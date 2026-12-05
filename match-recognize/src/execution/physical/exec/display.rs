@@ -17,7 +17,6 @@
 
 use std::fmt::Formatter;
 
-use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::ExecutionPlan;
 
 use crate::core::vm::VmTier;
@@ -397,7 +396,7 @@ fn format_aggregates(
         .iter()
         .map(|aggregate| {
             let column = input_schema.field(aggregate.column().index()).name();
-            let expression = Expr::AggregateFunction(aggregate.function().clone());
+            let expression = aggregate.function_display();
             let suffix = aggregate_symbol_suffix(program, aggregate.symbol_id());
             let backend = aggregate_backend(program, aggregate.backend());
             format!("{column}={expression}{suffix}:{backend}")

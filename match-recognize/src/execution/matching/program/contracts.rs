@@ -36,7 +36,6 @@ use crate::planning::{
 };
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, internal_err};
-use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::PhysicalExpr;
@@ -617,7 +616,7 @@ pub(crate) struct AggregateProgram {
     input_expressions: Vec<Arc<dyn PhysicalExpr>>,
     has_volatile_inputs: bool,
     reads_classifier: bool,
-    function: AggregateFunction,
+    function_display: String,
     backend: ManagedAggregateBackend,
     symbol_id: Option<SymbolId>,
     accumulator_input_mode: AccumulatorInputMode,
@@ -634,7 +633,7 @@ impl AggregateProgram {
     pub(crate) fn try_new(
         id: AggregateId,
         expression: Arc<AggregateFunctionExpr>,
-        function: AggregateFunction,
+        function_display: impl Into<String>,
         backend: ManagedAggregateBackend,
         accumulator_input_mode: AccumulatorInputMode,
         counts_every_row: bool,
@@ -683,7 +682,7 @@ impl AggregateProgram {
             input_expressions,
             has_volatile_inputs,
             reads_classifier,
-            function,
+            function_display: function_display.into(),
             backend,
             symbol_id,
             accumulator_input_mode,
@@ -713,8 +712,8 @@ impl AggregateProgram {
         self.reads_classifier
     }
 
-    pub(crate) fn function(&self) -> &AggregateFunction {
-        &self.function
+    pub(crate) fn function_display(&self) -> &str {
+        &self.function_display
     }
 
     pub(crate) const fn backend(&self) -> ManagedAggregateBackend {
@@ -755,7 +754,6 @@ mod aggregate_program_contract_tests {
     use super::*;
     use datafusion::arrow::datatypes::Field;
     use datafusion::functions_aggregate::first_last::first_value_udaf;
-    use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
@@ -781,20 +779,10 @@ mod aggregate_program_contract_tests {
                 .build()
                 .unwrap(),
         );
-        let function = AggregateFunction {
-            func: first,
-            params: AggregateFunctionParams {
-                args: vec![],
-                distinct: false,
-                filter: None,
-                order_by: vec![],
-                null_treatment: None,
-            },
-        };
         let program = AggregateProgram::try_new(
             AggregateId::try_new(0, 1).unwrap(),
             expression,
-            function,
+            "first_value(value)",
             ManagedAggregateBackend::Accumulator,
             AccumulatorInputMode::Batch,
             false,

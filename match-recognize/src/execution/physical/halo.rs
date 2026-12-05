@@ -25,10 +25,11 @@ use datafusion::arrow::array::{Array, ArrayRef, Int64Array, UInt64Array};
 use datafusion::arrow::compute::{SortColumn, SortOptions};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use datafusion::common::stats::{ColumnStatistics, Precision};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::utils::evaluate_partition_ranges;
 use datafusion::common::utils::memory::RecordBatchMemoryTracker;
-use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::common::{DataFusionError, Result, Statistics, internal_err};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
@@ -37,11 +38,12 @@ use datafusion::physical_expr_common::sort_expr::{
     LexOrdering, OrderingRequirements, PhysicalSortExpr,
 };
 use datafusion::physical_plan::execution_plan::{
-    ChildrenPropertiesMode, PlanProperties, ReplaceChildrenOptions,
+    CardinalityEffect, ChildrenPropertiesMode, PlanProperties, ReplaceChildrenOptions,
 };
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
+use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
     InputDistributionRequirements, Partitioning, SendableRecordBatchStream,
@@ -284,6 +286,79 @@ impl ExecutionPlan for HaloChunkExec {
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false]
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        if self.halo_rows == 0 {
+            CardinalityEffect::Equal
+        } else {
+            CardinalityEffect::GreaterEqual
+        }
+    }
+
+    fn child_stats_requests(&self, _partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(None)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let [child] = input_stats else {
+            return internal_err!(
+                "HaloChunkExec expected statistics for 1 child, got {}",
+                input_stats.len()
+            );
+        };
+        let duplicated_possible = self.halo_rows > 0
+            && !matches!(child.num_rows, Precision::Exact(rows) if rows <= self.core_rows);
+        let num_rows = match child.num_rows {
+            Precision::Exact(rows) if !duplicated_possible => Precision::Exact(rows),
+            Precision::Exact(rows) | Precision::Inexact(rows) => {
+                let extra_chunks = rows.saturating_sub(1) / self.core_rows;
+                Precision::Inexact(
+                    rows.saturating_add(extra_chunks.saturating_mul(self.halo_rows)),
+                )
+            }
+            Precision::Absent => Precision::Absent,
+        };
+        let input_cols = self.input.schema().fields().len();
+        let mut column_statistics = if child.column_statistics.len() == input_cols {
+            child
+                .column_statistics
+                .iter()
+                .map(|col| {
+                    if duplicated_possible {
+                        ColumnStatistics {
+                            null_count: if matches!(col.null_count, Precision::Exact(0)) {
+                                Precision::Exact(0)
+                            } else {
+                                Precision::Absent
+                            },
+                            max_value: col.max_value.clone(),
+                            min_value: col.min_value.clone(),
+                            distinct_count: col.distinct_count,
+                            ..ColumnStatistics::new_unknown()
+                        }
+                    } else {
+                        col.clone()
+                    }
+                })
+                .collect()
+        } else {
+            vec![ColumnStatistics::new_unknown(); input_cols]
+        };
+        let private_cols = 1 + usize::from(!self.partition_by.is_empty());
+        column_statistics.resize_with(
+            column_statistics.len() + private_cols,
+            ColumnStatistics::new_unknown,
+        );
+        Ok(Arc::new(Statistics {
+            num_rows,
+            total_byte_size: Precision::Absent,
+            column_statistics,
+        }))
     }
 
     fn execute(
@@ -902,6 +977,54 @@ impl ExecutionPlan for HaloFinalizeExec {
 
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![true]
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        CardinalityEffect::Equal
+    }
+
+    fn child_stats_requests(&self, _partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(None)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        let [child] = input_stats else {
+            return internal_err!(
+                "HaloFinalizeExec expected statistics for 1 child, got {}",
+                input_stats.len()
+            );
+        };
+        let column_statistics =
+            if child.column_statistics.len() == self.input.schema().fields().len() {
+                let mut cols = child.column_statistics.clone();
+                if let Some(mn_col) = self.match_number_column {
+                    let null_count = cols[mn_col].null_count;
+                    cols[mn_col] = ColumnStatistics {
+                        null_count,
+                        ..ColumnStatistics::new_unknown()
+                    };
+                }
+                if let Some(group_column) = self.group_column {
+                    let high = group_column.max(self.chunk_column);
+                    let low = group_column.min(self.chunk_column);
+                    cols.remove(high);
+                    cols.remove(low);
+                } else {
+                    cols.remove(self.chunk_column);
+                }
+                cols
+            } else {
+                vec![ColumnStatistics::new_unknown(); self.schema.fields().len()]
+            };
+        Ok(Arc::new(Statistics {
+            num_rows: child.num_rows,
+            total_byte_size: Precision::Absent,
+            column_statistics,
+        }))
     }
 
     fn execute(
@@ -1824,6 +1947,174 @@ mod tests {
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_columns(), 0);
         assert_eq!(batches[0].num_rows(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn halo_chunk_and_finalize_statistics_and_cardinality_contracts() -> Result<()> {
+        use datafusion::common::ScalarValue;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::statistics::StatisticsContext;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let p_col = || vec![Arc::new(Column::new("p", 0)) as Arc<dyn PhysicalExpr>];
+        let chunk = HaloChunkExec::try_new(
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            None,
+            None,
+            p_col(),
+            10,
+            4,
+        )?;
+        assert!(matches!(
+            chunk.cardinality_effect(),
+            CardinalityEffect::GreaterEqual
+        ));
+        assert_eq!(chunk.child_stats_requests(None), vec![ChildStats::At(None)]);
+        assert_eq!(
+            chunk.child_stats_requests(Some(0)),
+            vec![ChildStats::At(None)]
+        );
+        let no_halo = HaloChunkExec::try_new(
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            None,
+            None,
+            p_col(),
+            10,
+            1,
+        )?;
+        assert!(matches!(
+            no_halo.cardinality_effect(),
+            CardinalityEffect::Equal
+        ));
+
+        let args = StatisticsArgs::default();
+        let no_nulls = ColumnStatistics {
+            null_count: Precision::Exact(0),
+            min_value: Precision::Exact(ScalarValue::Int64(Some(1))),
+            max_value: Precision::Exact(ScalarValue::Int64(Some(25))),
+            distinct_count: Precision::Exact(5),
+            ..ColumnStatistics::new_unknown()
+        };
+        let with_nulls = ColumnStatistics {
+            null_count: Precision::Exact(2),
+            ..no_nulls.clone()
+        };
+        let stats = chunk.statistics_from_inputs(
+            &[Arc::new(Statistics {
+                num_rows: Precision::Exact(25),
+                total_byte_size: Precision::Exact(400),
+                column_statistics: vec![no_nulls.clone(), with_nulls],
+            })],
+            &args,
+        )?;
+        // 25 rows with core_rows=10 -> 2 boundaries * halo_rows(3) = 6 extra rows
+        assert_eq!(stats.num_rows, Precision::Inexact(31));
+        assert_eq!(stats.total_byte_size, Precision::Absent);
+        assert_eq!(stats.column_statistics.len(), 4);
+        assert_eq!(stats.column_statistics[0].null_count, Precision::Exact(0));
+        assert_eq!(stats.column_statistics[1].null_count, Precision::Absent);
+        assert_eq!(stats.column_statistics[0].min_value, no_nulls.min_value);
+        assert_eq!(stats.column_statistics[0].max_value, no_nulls.max_value);
+        assert_eq!(
+            stats.column_statistics[2..],
+            [
+                ColumnStatistics::new_unknown(),
+                ColumnStatistics::new_unknown()
+            ]
+        );
+
+        let zero = chunk.statistics_from_inputs(
+            &[Arc::new(
+                Statistics::new_unknown(&schema).with_num_rows(Precision::Exact(0)),
+            )],
+            &args,
+        )?;
+        assert_eq!(zero.num_rows, Precision::Exact(0));
+
+        // Single-partition HaloChunkExec over a 4-partition child aggregates whole-child stats.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1; 10])),
+                Arc::new(Int64Array::from_iter_values(1..=10)),
+            ],
+        )?;
+        let multi = HaloChunkExec::try_new(
+            DataSourceExec::from_data_source(MemorySourceConfig::try_new(
+                &vec![vec![batch]; 4],
+                Arc::clone(&schema),
+                None,
+            )?),
+            None,
+            None,
+            p_col(),
+            10,
+            4,
+        )?;
+        let sctx = StatisticsContext::new();
+        let all = sctx.compute(&multi, &StatisticsArgs::new())?;
+        let p0 = sctx.compute(&multi, &StatisticsArgs::new().with_partition(Some(0)))?;
+        assert_eq!(p0.num_rows, Precision::Inexact(49));
+        assert_eq!(all.num_rows, Precision::Inexact(49));
+
+        // HaloFinalizeExec strips group + chunk columns and clears renumbered MATCH_NUMBER bounds.
+        let fin_in = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int64, false),
+            Field::new(HALO_GROUP_ID, DataType::UInt64, false),
+            Field::new(HALO_CHUNK_ID, DataType::UInt64, false),
+            Field::new("__mr_match_number", DataType::Int64, false),
+        ]));
+        let fin_out = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int64, false),
+            Field::new("__mr_match_number", DataType::Int64, false),
+        ]));
+        let fin = HaloFinalizeExec::try_new(
+            Arc::new(EmptyExec::new(fin_in)),
+            fin_out,
+            Some(1),
+            2,
+            Some(3),
+        )?;
+        assert!(matches!(fin.cardinality_effect(), CardinalityEffect::Equal));
+        assert_eq!(
+            fin.child_stats_requests(Some(0)),
+            vec![ChildStats::At(None)]
+        );
+        let fin_stats = fin.statistics_from_inputs(
+            &[Arc::new(Statistics {
+                num_rows: Precision::Exact(12),
+                total_byte_size: Precision::Exact(384),
+                column_statistics: vec![
+                    no_nulls.clone(),
+                    ColumnStatistics::new_unknown(),
+                    ColumnStatistics::new_unknown(),
+                    no_nulls.clone(),
+                ],
+            })],
+            &args,
+        )?;
+        assert_eq!(fin_stats.num_rows, Precision::Exact(12));
+        assert_eq!(fin_stats.total_byte_size, Precision::Absent);
+        assert_eq!(fin_stats.column_statistics.len(), 2);
+        assert_eq!(fin_stats.column_statistics[0].max_value, no_nulls.max_value);
+        assert_eq!(
+            fin_stats.column_statistics[1].null_count,
+            Precision::Exact(0)
+        );
+        assert_eq!(
+            (
+                &fin_stats.column_statistics[1].min_value,
+                &fin_stats.column_statistics[1].max_value,
+                &fin_stats.column_statistics[1].distinct_count,
+            ),
+            (&Precision::Absent, &Precision::Absent, &Precision::Absent)
+        );
         Ok(())
     }
 }

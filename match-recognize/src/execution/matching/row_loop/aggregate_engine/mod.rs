@@ -596,7 +596,6 @@ mod tests {
     };
     use datafusion::functions_aggregate::count::count_udaf;
     use datafusion::functions_aggregate::first_last::first_value_udaf;
-    use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
     use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
     use datafusion::logical_expr::{ColumnarValue, Volatility, col, create_udf};
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
@@ -674,19 +673,12 @@ mod tests {
                 options: SortOptions::default(),
             }]);
         }
+        let expression = Arc::new(builder.build().unwrap());
+        let function_display = expression.name().to_owned();
         let program = AggregateProgram::try_new(
             AggregateId::try_new(0, 1).unwrap(),
-            Arc::new(builder.build().unwrap()),
-            AggregateFunction {
-                func: aggregate,
-                params: AggregateFunctionParams {
-                    args: vec![],
-                    distinct: false,
-                    filter: None,
-                    order_by: vec![],
-                    null_treatment: None,
-                },
-            },
+            expression,
+            function_display,
             ManagedAggregateBackend::Accumulator,
             AccumulatorInputMode::Batch,
             false,

@@ -129,8 +129,9 @@ use sql::MatchRecognizePlanner;
 ///
 /// Function registration uses the following names:
 ///
-/// - scalar: `match_number`, `match_sequence_number`, `classifier`, and
-///   `excluded`;
+/// - scalar: `match_number`, `match_sequence_number`, `classifier`, `excluded`,
+///   and internal partition-key helpers `__mr_partition_float_key`,
+///   `__mr_volatile_key`, and `__mr_raw_group_key`;
 /// - window: `first`, `last`, `prev`, and `next`;
 /// - aggregate: `__mr_first_agg`, `__mr_last_agg`, `__mr_prev_agg`, and
 ///   `__mr_next_agg`. Zero-offset match-level `FIRST` and `LAST` continue to
@@ -260,12 +261,36 @@ pub mod advanced {
     ///
     /// This replaces any query planner already configured on `builder` and
     /// appends [`physical_optimizer_rule`]. Other builder fields are preserved.
-    /// Calling this hook repeatedly replaces the query planner and appends
-    /// another physical rule each time.
+    /// Outer query-planner wrappers (such as distributed planners) must be
+    /// installed *after* calling this hook so they wrap the `MATCH_RECOGNIZE`
+    /// query planner rather than being replaced by it. Calling this hook
+    /// repeatedly replaces the query planner and appends another physical rule
+    /// each time.
     pub fn configure_builder(builder: SessionStateBuilder) -> SessionStateBuilder {
         builder
             .with_query_planner(Arc::new(MatchRecognizeQueryPlanner::new()))
             .with_physical_optimizer_rule(physical_optimizer_rule())
+    }
+
+    /// Register the extension's scalar, window, and aggregate functions on built state.
+    ///
+    /// Scalar functions are registered first, followed by window functions and
+    /// aggregate functions. Existing entries with the same names are replaced.
+    /// The exact function names and collision behavior are listed by
+    /// [`crate::new_match_recognize_context`].
+    ///
+    /// Execution-only worker sessions (for example distributed workers decoding
+    /// physical plans without parsing SQL) can call this hook instead of
+    /// [`register_state`] to avoid registering the SQL relation planner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error propagated from registration of a scalar, window, or
+    /// aggregate function.
+    pub fn register_functions(
+        state: &mut SessionState,
+    ) -> datafusion::common::Result<()> {
+        functions::register_all(state)
     }
 
     /// Register functions and the optional SQL relation planner on built state.
@@ -289,7 +314,7 @@ pub mod advanced {
     /// aggregate function or, with the `sql` feature, from registration of the
     /// SQL relation planner.
     pub fn register_state(state: &mut SessionState) -> datafusion::common::Result<()> {
-        functions::register_all(state)?;
+        register_functions(state)?;
 
         #[cfg(feature = "sql")]
         state.register_relation_planner(Arc::new(MatchRecognizePlanner))?;

@@ -15,7 +15,7 @@
 
 //! Give computed partition keys one input value shared by matching and output.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::planning::NamedExpr;
 use crate::planning::logical::LoweredMatchSpec;
@@ -25,17 +25,21 @@ use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::ScalarValue;
 use datafusion::common::float_semantics::{has_float_leaf, normalize_floats};
 use datafusion::common::tree_node::{TransformedResult, TreeNode};
-use datafusion::common::{DFSchema, Result, internal_datafusion_err};
+use datafusion::common::{DFSchema, Result};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs,
     ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SortExpr, Volatility, lit,
 };
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 
-static VOLATILE_KEY: LazyLock<ScalarUDF> =
-    LazyLock::new(|| ScalarUDF::new_from_impl(VolatileKey));
+static VOLATILE_KEY: LazyLock<Arc<ScalarUDF>> =
+    LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(VolatileKey)));
 static VOLATILE_KEY_SIGNATURE: LazyLock<Signature> =
     LazyLock::new(|| Signature::any(2, Volatility::Volatile));
+
+pub(crate) fn volatile_key_udf() -> Arc<ScalarUDF> {
+    Arc::clone(&VOLATILE_KEY)
+}
 
 /// Keeps distinct source occurrences apart in DataFusion's projection properties.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -51,26 +55,35 @@ impl ScalarUDFImpl for VolatileKey {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        arg_types.first().cloned().ok_or_else(missing_volatile_key)
+        match arg_types {
+            [value, _] => Ok(value.clone()),
+            _ => datafusion::common::internal_err!(
+                "__mr_volatile_key expects 2 arguments, got {}",
+                arg_types.len()
+            ),
+        }
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        args.arg_fields
-            .first()
-            .cloned()
-            .ok_or_else(missing_volatile_key)
+        match args.arg_fields {
+            [value, _] => Ok(value.clone()),
+            _ => datafusion::common::internal_err!(
+                "__mr_volatile_key expects 2 arguments, got {}",
+                args.arg_fields.len()
+            ),
+        }
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        args.args
-            .into_iter()
-            .next()
-            .ok_or_else(missing_volatile_key)
+        let len = args.args.len();
+        let mut iter = args.args.into_iter();
+        match (iter.next(), iter.next(), iter.next()) {
+            (Some(value), Some(_), None) => Ok(value),
+            _ => datafusion::common::internal_err!(
+                "__mr_volatile_key expects 2 arguments, got {len}"
+            ),
+        }
     }
-}
-
-fn missing_volatile_key() -> datafusion::common::DataFusionError {
-    internal_datafusion_err!("MATCH_RECOGNIZE volatile key marker is missing its value")
 }
 
 /// Partition equality follows DataFusion GROUP BY, while ORDER BY and the
@@ -78,10 +91,14 @@ fn missing_volatile_key() -> datafusion::common::DataFusionError {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct PartitionFloatKey;
 
-static PARTITION_FLOAT_KEY: LazyLock<ScalarUDF> =
-    LazyLock::new(|| ScalarUDF::new_from_impl(PartitionFloatKey));
+static PARTITION_FLOAT_KEY: LazyLock<Arc<ScalarUDF>> =
+    LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(PartitionFloatKey)));
 static PARTITION_FLOAT_SIGNATURE: LazyLock<Signature> =
     LazyLock::new(|| Signature::any(1, Volatility::Immutable));
+
+pub(crate) fn partition_float_key_udf() -> Arc<ScalarUDF> {
+    Arc::clone(&PARTITION_FLOAT_KEY)
+}
 
 impl ScalarUDFImpl for PartitionFloatKey {
     fn name(&self) -> &str {
@@ -93,24 +110,38 @@ impl ScalarUDFImpl for PartitionFloatKey {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        Ok(arg_types[0].clone())
+        match arg_types {
+            [arg] => Ok(arg.clone()),
+            _ => datafusion::common::internal_err!(
+                "__mr_partition_float_key expects 1 argument, got {}",
+                arg_types.len()
+            ),
+        }
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        Ok(args.arg_fields[0].clone())
+        match args.arg_fields {
+            [field] => Ok(field.clone()),
+            _ => datafusion::common::internal_err!(
+                "__mr_partition_float_key expects 1 argument, got {}",
+                args.arg_fields.len()
+            ),
+        }
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        match args.args.into_iter().next() {
-            Some(ColumnarValue::Array(array)) => {
+        let len = args.args.len();
+        let mut iter = args.args.into_iter();
+        match (iter.next(), iter.next()) {
+            (Some(ColumnarValue::Array(array)), None) => {
                 Ok(ColumnarValue::Array(normalize_floats(&array)))
             }
-            Some(ColumnarValue::Scalar(value)) => {
+            (Some(ColumnarValue::Scalar(value)), None) => {
                 Ok(ColumnarValue::Scalar(value.normalize()))
             }
-            None => {
-                datafusion::common::internal_err!("missing MATCH_RECOGNIZE partition key")
-            }
+            _ => datafusion::common::internal_err!(
+                "__mr_partition_float_key expects 1 argument, got {len}"
+            ),
         }
     }
 }
@@ -448,5 +479,42 @@ mod tests {
         assert_eq!(prepared.schema().columns()[0], source_column);
         assert_eq!(prepared.schema().fields().len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn internal_key_udfs_reject_wrong_arity_without_panicking() {
+        use datafusion::arrow::datatypes::Field;
+        use datafusion::common::config::ConfigOptions;
+
+        let ret_field = Arc::new(Field::new("out", DataType::Float64, true));
+        let arg = ColumnarValue::Scalar(ScalarValue::Float64(Some(1.0)));
+        for (udf, bad_arities) in [
+            (PARTITION_FLOAT_KEY.as_ref(), [0, 2]),
+            (VOLATILE_KEY.as_ref(), [0, 3]),
+        ] {
+            for count in bad_arities {
+                let types = vec![DataType::Float64; count];
+                let fields = vec![Arc::clone(&ret_field); count];
+                let scalars: Vec<Option<&ScalarValue>> = vec![None; count];
+                assert!(udf.return_type(&types).is_err());
+                assert!(
+                    udf.return_field_from_args(ReturnFieldArgs {
+                        arg_fields: &fields,
+                        scalar_arguments: &scalars,
+                    })
+                    .is_err()
+                );
+                assert!(
+                    udf.invoke_with_args(ScalarFunctionArgs {
+                        args: vec![arg.clone(); count],
+                        arg_fields: fields,
+                        number_rows: 1,
+                        return_field: Arc::clone(&ret_field),
+                        config_options: Arc::new(ConfigOptions::default()),
+                    })
+                    .is_err()
+                );
+            }
+        }
     }
 }

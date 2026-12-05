@@ -316,7 +316,7 @@ fn build_aggregate_programs(
         aggregate_programs.push(AggregateProgram::try_new(
             routed.id(),
             agg_expr,
-            func.clone(),
+            Expr::AggregateFunction(func.clone()).to_string(),
             routed.backend(),
             routed.accumulator_input_mode(),
             routed.counts_every_row(),

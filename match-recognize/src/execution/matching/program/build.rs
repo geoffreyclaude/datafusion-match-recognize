@@ -484,7 +484,6 @@ mod tests {
     use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
     use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::functions_aggregate::count::count_udaf;
-    use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_expr::expressions::Literal;
     use datafusion::physical_plan::{PhysicalExpr, expressions::Column};
@@ -699,20 +698,11 @@ mod tests {
                     .build()
                     .unwrap(),
                 );
-                let function = AggregateFunction {
-                    func: Arc::clone(&count),
-                    params: AggregateFunctionParams {
-                        args: vec![],
-                        distinct: false,
-                        filter: None,
-                        order_by: vec![],
-                        null_treatment: None,
-                    },
-                };
+                let function_display = expression.name().to_owned();
                 AggregateProgram::try_new(
                     AggregateId::try_new(index, aggregate_count).unwrap(),
                     expression,
-                    function,
+                    function_display,
                     backend,
                     AccumulatorInputMode::Batch,
                     counts_every_row,

@@ -27,8 +27,11 @@ use datafusion::physical_plan::metrics::{
     MetricCategory, MetricValue,
 };
 
-/// Maximum poll duration in nanoseconds. DataFusion's ordinary Time adds values
-/// across partitions, so this metric supplies its own merge operation.
+/// Maximum poll duration in nanoseconds. DataFusion's ordinary `Time` sums
+/// values across partitions and no built-in max-time `MetricValue` exists, so
+/// this metric stays `MetricValue::Custom` to supply a max merge operation
+/// (distributed runtimes that only serialize built-in metric variants drop
+/// unknown custom metrics cleanly).
 #[derive(Debug, Default)]
 struct PollTimeMax(AtomicUsize);
 

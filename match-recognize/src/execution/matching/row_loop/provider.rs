@@ -339,9 +339,6 @@ mod tests {
         use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
         use datafusion::common::DFSchema;
         use datafusion::functions_aggregate::count::count_udaf;
-        use datafusion::logical_expr::expr::{
-            AggregateFunction, AggregateFunctionParams,
-        };
         use datafusion::logical_expr::{
             ColumnarValue, Volatility, col, create_udf,
             physical_planning_context::PhysicalPlanningContext,
@@ -419,20 +416,11 @@ mod tests {
                         .build()
                         .unwrap(),
                 );
-                let function = AggregateFunction {
-                    func: count,
-                    params: AggregateFunctionParams {
-                        args: vec![],
-                        distinct: false,
-                        filter: None,
-                        order_by: vec![],
-                        null_treatment: None,
-                    },
-                };
+                let function_display = expression.name().to_owned();
                 AggregateProgram::try_new(
                     AggregateId::try_new(id, 2).unwrap(),
                     expression,
-                    function,
+                    function_display,
                     ManagedAggregateBackend::Accumulator,
                     AccumulatorInputMode::Batch,
                     false,

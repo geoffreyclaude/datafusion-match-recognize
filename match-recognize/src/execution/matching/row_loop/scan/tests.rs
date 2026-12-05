@@ -56,7 +56,6 @@ use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::DataFusionError;
-use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 use std::sync::Arc;
@@ -123,19 +122,11 @@ fn wide_aggregate_harness(
                     .build()
                     .unwrap(),
             );
+            let function_display = expression.name().to_owned();
             AggregateProgram::try_new(
                 AggregateId::try_new(id, WIDE_AGGREGATE_PROGRAMS).unwrap(),
                 expression,
-                AggregateFunction {
-                    func: Arc::clone(&count_udaf),
-                    params: AggregateFunctionParams {
-                        args: vec![],
-                        distinct: false,
-                        filter: None,
-                        order_by: vec![],
-                        null_treatment: None,
-                    },
-                },
+                function_display,
                 ManagedAggregateBackend::Accumulator,
                 AccumulatorInputMode::Batch,
                 true,

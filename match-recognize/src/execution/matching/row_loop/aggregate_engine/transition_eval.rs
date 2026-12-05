@@ -1084,9 +1084,6 @@ mod tests {
         use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
         use datafusion::arrow::array::Decimal128Array;
         use datafusion::functions_aggregate::average::avg_udaf;
-        use datafusion::logical_expr::expr::{
-            AggregateFunction, AggregateFunctionParams,
-        };
         use datafusion::logical_expr::{col, lit};
         use datafusion::physical_expr::aggregate::AggregateExprBuilder;
         use datafusion::physical_expr::expressions::{Column, Literal};
@@ -1132,16 +1129,7 @@ mod tests {
                     .build()
                     .unwrap(),
                 ),
-                AggregateFunction {
-                    func: avg_udaf(),
-                    params: AggregateFunctionParams {
-                        args: vec![col("d")],
-                        distinct: false,
-                        filter: None,
-                        order_by: vec![],
-                        null_treatment: None,
-                    },
-                },
+                "avg(d)",
                 ManagedAggregateBackend::Registers,
                 AccumulatorInputMode::Batch,
                 false,
