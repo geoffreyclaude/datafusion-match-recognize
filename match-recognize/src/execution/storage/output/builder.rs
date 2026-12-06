@@ -448,7 +448,11 @@ impl OutputBatchBuilder {
             .inspect_err(|_| self.rollback_class_bytes(before))
     }
 
-    fn reserve_rows(&mut self, additional: usize, context: &str) -> Result<()> {
+    pub(in crate::execution::storage) fn reserve_rows(
+        &mut self,
+        additional: usize,
+        context: &str,
+    ) -> Result<()> {
         if let Some(rows) = self.rows_without_input {
             rows.checked_add(additional).ok_or_else(|| {
                 DataFusionError::ResourcesExhausted(
@@ -497,6 +501,19 @@ impl OutputBatchBuilder {
         }
         if let Some(builder) = &mut self.excluded_builder {
             builder.append_value(row.excluded);
+        }
+    }
+
+    /// Append one reserved `ONE ROW PER MATCH` summary row with no input columns
+    /// and without pinning `min_buffered_row`.
+    #[inline]
+    pub(in crate::execution::storage) fn begin_reserved_row_without_history(
+        &mut self,
+        match_number: i64,
+    ) {
+        *self.rows_without_input.as_mut().expect("no-input output") += 1;
+        if let Some(builder) = &mut self.match_num_builder {
+            builder.append_value(match_number);
         }
     }
 

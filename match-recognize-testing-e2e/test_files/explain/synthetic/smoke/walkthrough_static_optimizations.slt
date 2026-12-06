@@ -146,7 +146,7 @@ logical_plan
 07)------------Values: (Int64(1), Int64(18)), (Int64(2), Int64(19)), (Int64(3), Int64(22)), (Int64(4), Int64(17)), (Int64(5), Int64(18))...
 physical_plan
 01)ProjectionExec: expr=[seq@0 as seq, __mr_match_number@2 as mn, __mr_classifier@1 as role]
-02)--MatchRecognizePatternExec: pattern=[^ COLD++ WARM], lane_scan=[generic:graph], defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[seq], metadata=[__mr_classifier,__mr_match_number]}
+02)--MatchRecognizePatternExec: pattern=[^ COLD++ WARM], defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[seq], metadata=[__mr_classifier,__mr_match_number]}
 03)----ProjectionExec: expr=[column1@0 as seq, column2@1 as column2]
 04)------SortExec: expr=[column1@0 ASC NULLS LAST], preserve_partitioning=[false]
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]

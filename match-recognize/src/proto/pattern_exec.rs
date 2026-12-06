@@ -139,19 +139,18 @@ impl ExtensionPlanFromProto for MatchRecognizePatternExec {
             "MatchRecognizePatternExec",
         )?;
         let child_schema = input.schema();
-        let worker_limits = ctx
+        let worker_config = ctx
             .task_ctx()
             .session_config()
             .options()
             .extensions
             .get::<MatchRecognizeConfig>()
-            .map(|mr| mr.limits.pattern_compile_limits())
-            .unwrap_or_else(|| {
-                MatchRecognizeConfig::default()
-                    .limits
-                    .pattern_compile_limits()
-            });
-        let limits = clamp_limits(wire.pattern_compile_limits, worker_limits);
+            .cloned()
+            .unwrap_or_default();
+        let limits = clamp_limits(
+            wire.pattern_compile_limits,
+            worker_config.limits.pattern_compile_limits(),
+        );
         let program = Arc::new(decode_program(wire.program, limits, &tables)?);
 
         let partition_by = wire
@@ -187,8 +186,13 @@ impl ExtensionPlanFromProto for MatchRecognizePatternExec {
         );
 
         let bound = BoundMatchPlan::from_checked_parts(layout, program, display);
-        let mut policy =
-            PlannedRuntimePolicy::new(&bound, limits, wire.compact_paths_disabled);
+        let mut policy = PlannedRuntimePolicy::new(
+            &bound,
+            limits,
+            wire.compact_paths_disabled,
+            worker_config.diagnostics.disable_replay_free_advance,
+            wire.raw_float_groups,
+        );
         if wire.candidate_start_core_rows.is_some() {
             policy = policy.for_halo();
         }

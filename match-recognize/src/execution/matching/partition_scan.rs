@@ -127,6 +127,7 @@ pub(in crate::execution) struct PartitionScan {
     flush_threshold: usize,
     yield_policy: crate::config::YieldPolicy,
     has_partition_by: bool,
+    replay_free_pruning: bool,
     candidate_start_core_rows: Option<NonZeroUsize>,
     accumulator: MatchAccumulator,
 }
@@ -196,9 +197,14 @@ impl PartitionScan {
             flush_threshold,
             yield_policy,
             has_partition_by,
+            replay_free_pruning: false,
             candidate_start_core_rows,
             accumulator,
         })
+    }
+
+    pub(in crate::execution) fn enable_replay_free_pruning(&mut self) {
+        self.replay_free_pruning = true;
     }
 
     pub(crate) fn set_yield_policy(&mut self, policy: crate::config::YieldPolicy) {
@@ -1243,6 +1249,20 @@ impl PartitionScan {
                     "MATCH_RECOGNIZE logical partition ID space exhausted".into(),
                 )
             })?;
+            // Compact open partition keys once on activation before
+            // `ScanContinuation` clones `logical.key`, so later heads reuse the
+            // compacted `Arc` (preserving `Arc::ptr_eq` in
+            // `PartitionKeyBinding::same_owner`) and earlier batches can be pruned.
+            let key = match &descriptor.key {
+                PartitionKeyBinding::Canonical(key)
+                    if !descriptor.ends_partition && self.replay_free_pruning =>
+                {
+                    PartitionKeyBinding::Canonical(
+                        key.compact_single_row(&self.state_memory)?,
+                    )
+                }
+                other => other.clone(),
+            };
             let scan = match &mut self.scratch {
                 Some(recycled) => {
                     let next_match = if self.has_partition_by {
@@ -1264,7 +1284,7 @@ impl PartitionScan {
             };
             scan.partition.logical = Some(LogicalPartitionBinding {
                 partition_id: target,
-                key: descriptor.key.clone(),
+                key,
             });
             scan.commit_execution_identity(self.execution_partition_id, program_id);
             scan.partition.absolute_partition_start = absolute_start;

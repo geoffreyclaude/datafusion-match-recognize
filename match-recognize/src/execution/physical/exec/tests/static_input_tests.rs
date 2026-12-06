@@ -280,6 +280,7 @@ fn observed_stream(
             program,
             partition_by_sort_keys: vec![PhysicalSortExpr::new_default(key)],
             retention: PartitionRetention::ThresholdSafe,
+            replay_free_pruning: false,
             candidate_start_core_rows: None,
             output_batch_size: None,
             flush_threshold: threshold,

@@ -580,7 +580,8 @@ impl ClosedDirectDriver<'_> {
                                     ));
                                 }
                                 StaticProbe::NoMatch(r) | StaticProbe::Boundary(r) => {
-                                    if matcher.program.can_skip_candidate_evaluation()
+                                    if !start_anchored
+                                        && matcher.program.can_skip_candidate_evaluation()
                                         && lane_scan::start_search::graph_work_threshold(
                                             program,
                                         )
@@ -727,7 +728,8 @@ impl ClosedDirectDriver<'_> {
                         }
                         // Share expensive static failures in the retained candidate
                         // driver, whose search survives work-budget suspension.
-                        if program.payload_symbols == 0
+                        if !start_anchored
+                            && program.payload_symbols == 0
                             && matcher.program.can_skip_candidate_evaluation()
                             && self.cursor.has_no_winner()
                             && lane_scan::start_search::graph_work_threshold(program)

@@ -158,8 +158,63 @@ impl PartitionRetention {
 pub(crate) struct PlannedRuntimePolicy {
     pattern_compile_limits: PatternCompileLimits,
     compact_paths_disabled: bool,
+    replay_free_disabled: bool,
+    raw_float_groups: bool,
     retention: PartitionRetention,
     parallel_qualification: Option<HaloQualification>,
+    replay_free_pruning: bool,
+}
+
+fn replay_free_pruning_eligible(
+    bound: &BoundMatchPlan,
+    retention: PartitionRetention,
+    compact_paths_disabled: bool,
+    replay_free_disabled: bool,
+    raw_float_groups: bool,
+) -> bool {
+    let program = bound.program.as_ref();
+    let output = program.output_plan();
+    let stream = output.stream();
+    let input_schema = bound.layout.input.schema();
+    !replay_free_disabled
+        && !compact_paths_disabled
+        && !raw_float_groups
+        && retention == PartitionRetention::ThresholdSafe
+        && matches!(
+            program.after_match_skip(),
+            ResolvedAfterMatchSkip::PastLastRow
+        )
+        && program.compiled_automaton().min_match_rows() > 0
+        && program
+            .base_variant()
+            .lane_scan_program()
+            .is_some_and(|lane| {
+                lane.exact_capacity
+                    && (program.is_mandatory_start_anchor_prunable()
+                        || (program.is_purely_static_skippable()
+                            && lane.greedy_prefix_mask != 0))
+            })
+        && matches!(program.rows_per_match(), RowsPerMatch::OneRow)
+        && program.output_spec().passthrough_input_indices().is_empty()
+        && !stream.emits_navigation_buffer_rows()
+        && stream.navigation_offsets().is_zero()
+        && !stream.has_classifier()
+        && !stream.has_sequence_number()
+        && !stream.has_excluded()
+        && stream.classifier_bitset_symbol_ids().is_empty()
+        && matches!(
+            output.finalizer(),
+            ExecutableOutputFinalizer::DirectCounts { summaries }
+                if summaries.iter().all(|s| matches!(
+                    s.value(),
+                    crate::execution::matching::SelectedValue::Count
+                ))
+        )
+        && bound.layout.partition_by.iter().all(|e| {
+            e.data_type(input_schema.as_ref()).is_ok_and(|dt| {
+                crate::execution::common::compaction::supports_streaming_compaction(&dt)
+            })
+        })
 }
 
 impl PlannedRuntimePolicy {
@@ -167,13 +222,26 @@ impl PlannedRuntimePolicy {
         bound: &BoundMatchPlan,
         pattern_compile_limits: PatternCompileLimits,
         compact_paths_disabled: bool,
+        replay_free_disabled: bool,
+        raw_float_groups: bool,
     ) -> Self {
         let program = bound.program.as_ref();
+        let retention = PartitionRetention::for_program(program);
+        let replay_free_pruning = replay_free_pruning_eligible(
+            bound,
+            retention,
+            compact_paths_disabled,
+            replay_free_disabled,
+            raw_float_groups,
+        );
         Self {
             pattern_compile_limits,
             compact_paths_disabled,
-            retention: PartitionRetention::for_program(program),
+            replay_free_disabled,
+            raw_float_groups,
+            retention,
             parallel_qualification: HaloQualification::for_program(program),
+            replay_free_pruning,
         }
     }
 
@@ -200,6 +268,9 @@ impl PlannedRuntimePolicy {
         mut config: MatchRecognizeConfig,
     ) -> MatchRecognizeConfig {
         config.diagnostics.disable_compact_paths |= self.compact_paths_disabled;
+        // Freeze the plan-owned replay-free switch rather than OR-ing with a
+        // later session override so execution always matches the planned policy.
+        config.diagnostics.disable_replay_free_advance = self.replay_free_disabled;
         config.limits.pattern_max_permute_branches = config
             .limits
             .pattern_max_permute_branches
@@ -223,6 +294,7 @@ impl PlannedRuntimePolicy {
         Self {
             retention: PartitionRetention::LogicalPartitionBoundaryOnly,
             parallel_qualification: None,
+            replay_free_pruning: false,
             ..self
         }
     }
@@ -365,9 +437,24 @@ impl MatchRecognizePatternExec {
             aware.classification = Some(Arc::new(classification));
         }
         aware.offset_columns = bound.offsets.map(Arc::new);
-        self.policy.parallel_qualification = HaloQualification::for_program(aware);
         self.bound.layout = self.bound.layout.rebuild_with_input(bound.input, program)?;
+        self.refresh_policy();
         Ok(self)
+    }
+
+    fn refresh_policy(&mut self) {
+        let refreshed = PlannedRuntimePolicy::new(
+            &self.bound,
+            self.policy.pattern_compile_limits,
+            self.policy.compact_paths_disabled,
+            self.policy.replay_free_disabled,
+            self.raw_float_groups,
+        );
+        self.policy = if self.candidate_start_core_rows.is_some() {
+            refreshed.for_halo()
+        } else {
+            refreshed
+        };
     }
 
     fn rebuild_with_child(
@@ -483,6 +570,9 @@ impl MatchRecognizePatternExec {
                 .rebuild_with_bypass(false, self.program().as_ref())
                 .expect("recomputing layout for raw float groups");
         }
+        if self.policy.raw_float_groups != raw_float_groups {
+            self.refresh_policy();
+        }
         self
     }
 
@@ -495,6 +585,7 @@ impl MatchRecognizePatternExec {
         core_rows: NonZeroUsize,
     ) -> Self {
         self.candidate_start_core_rows = Some(core_rows);
+        self.policy = self.policy.for_halo();
         if self.bound.layout.bypass_never_ordering {
             self.bound.layout = self
                 .bound
@@ -988,6 +1079,7 @@ impl ExecutionPlan for MatchRecognizePatternExec {
             program: Arc::clone(&self.bound.program),
             partition_by_sort_keys: self.partition_by_sort_keys()?,
             retention: self.policy.retention(),
+            replay_free_pruning: self.policy.replay_free_pruning,
             candidate_start_core_rows: self.candidate_start_core_rows,
             output_batch_size,
             flush_threshold,

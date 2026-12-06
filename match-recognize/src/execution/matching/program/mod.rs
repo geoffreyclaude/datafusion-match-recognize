@@ -103,6 +103,30 @@ impl ExecutableMatchProgram {
         Ok(cloned)
     }
 
+    /// True when every user symbol is a purely static, infallible, non-volatile
+    /// row predicate with no candidate state, aggregates, or deferred history.
+    /// Guards against `bind.rs` setting `can_skip_candidate_evaluation` for
+    /// infallible stateful `MatchAware` queries (e.g., `COUNT(A.*) <= 2`).
+    pub(crate) fn is_purely_static_skippable(&self) -> bool {
+        self.can_skip_candidate_evaluation
+            && self.aggregate_programs.is_empty()
+            && self.deferred_evaluator_factory.is_none()
+            && !self.prepared.has_deferred_history_operations
+            && self
+                .user_symbol_programs()
+                .all(|p| p.evaluator().mode() == SymbolEvalMode::Static)
+    }
+
+    /// True when a mandatory-`^` single-start pattern without `$` can advance
+    /// its floor past its sole start without re-reading earlier input rows.
+    pub(crate) fn is_mandatory_start_anchor_prunable(&self) -> bool {
+        self.is_purely_static_skippable()
+            && self
+                .compiled_automaton()
+                .has_mandatory_start_anchor_prefix()
+            && !self.compiled_automaton().has_end_anchor()
+    }
+
     pub(crate) fn is_infallible_never(&self) -> bool {
         matches!(self.normalized_pattern(), NormalizedPattern::Never)
             && self.can_skip_candidate_evaluation

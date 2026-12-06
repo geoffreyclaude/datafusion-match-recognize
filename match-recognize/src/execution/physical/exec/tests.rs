@@ -98,7 +98,11 @@ pub(super) struct PreparedTestPlan {
     pub(super) output: Arc<ExecutableOutputPlan>,
 }
 pub(super) fn prepare_test_plan(mut spec: TestPlanSpec) -> Result<PreparedTestPlan> {
-    let symbols = vec!["A".to_string()];
+    let input_schema = spec.input.schema();
+    let mut symbols = vec!["A".to_string()];
+    if input_schema.index_of("__mr_symbol_b").is_ok() {
+        symbols.push("B".to_string());
+    }
     let symbol_status = HashMap::new();
     let pattern = prepare_pattern(PatternPreparationInput {
         pattern: &spec.pattern,
@@ -108,7 +112,6 @@ pub(super) fn prepare_test_plan(mut spec: TestPlanSpec) -> Result<PreparedTestPl
         symbol_status: &symbol_status,
         pattern_compile_limits: spec.pattern_compile_limits,
     })?;
-    let input_schema = spec.input.schema();
     let output = match spec.selected_match_summary.take() {
         None => ExecutableOutputPlan::try_rows(
             input_schema.as_ref(),
@@ -145,17 +148,28 @@ pub(super) fn assemble_test_exec(
         program.as_ref(),
     )?;
     let bound = BoundMatchPlan::from_checked_parts(layout, program, display);
-    let policy =
-        PlannedRuntimePolicy::new(&bound, prepared.spec.pattern_compile_limits, false);
+    let policy = PlannedRuntimePolicy::new(
+        &bound,
+        prepared.spec.pattern_compile_limits,
+        false,
+        false,
+        false,
+    );
     Ok(MatchRecognizePatternExec::new(bound, policy))
 }
 fn build_test_exec(spec: TestPlanSpec) -> Result<MatchRecognizePatternExec> {
     let prepared = prepare_test_plan(spec)?;
     let schema = prepared.spec.input.schema();
-    let columns = vec![SymbolColumn {
-        id: SymbolId::try_new(1, 2).unwrap(),
-        column: ResolvedBoolColumn::new_validated(schema.index_of("__mr_symbol_a")?),
-    }];
+    let total = prepared.symbols.len() + 1;
+    let mut columns = Vec::with_capacity(prepared.symbols.len());
+    for (i, s) in prepared.symbols.iter().enumerate() {
+        let idx = schema.index_of(&format!("__mr_symbol_{}", s.to_ascii_lowercase()))?;
+        let column = ResolvedBoolColumn::new_validated(idx);
+        columns.push(SymbolColumn {
+            id: SymbolId::try_new(i + 1, total).unwrap(),
+            column,
+        });
+    }
     let program = static_test_program(
         schema,
         prepared.pattern.normalized_pattern.clone(),
@@ -822,6 +836,7 @@ async fn static_compute_timing_excludes_upstream_polls_and_suspension() -> Resul
             program: Arc::clone(exec.program()),
             partition_by_sort_keys: vec![],
             retention: PartitionRetention::ThresholdSafe,
+            replay_free_pruning: false,
             candidate_start_core_rows: None,
             output_batch_size: None,
             flush_threshold: 1024,
@@ -1319,8 +1334,13 @@ async fn never_with_compact_input(
     let bound = binder.bind(&mr, &[physical])?;
     assert!(bound.program.is_infallible_never());
     assert!(bound.layout.bypass_never_ordering);
-    let policy =
-        PlannedRuntimePolicy::new(&bound, PatternCompileLimits::default(), false);
+    let policy = PlannedRuntimePolicy::new(
+        &bound,
+        PatternCompileLimits::default(),
+        false,
+        false,
+        raw_float_groups,
+    );
     let exec = MatchRecognizePatternExec::new(bound, policy)
         .with_raw_float_groups(raw_float_groups);
     assert_eq!(exec.bound.layout.bypass_never_ordering, !raw_float_groups);
@@ -1365,6 +1385,102 @@ async fn raw_float_ordering_survives_compact_rebinding() -> Result<()> {
         assert!(exec.required_input_ordering()[0].is_some());
         assert_eq!(exec.maintains_input_order(), vec![true]);
         assert!(exec.properties().output_ordering().is_some());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_float_groups_gates_off_replay_free_pruning_locally_and_in_proto()
+-> Result<()> {
+    use datafusion::arrow::array::{ArrayRef, AsArray, Float64Array};
+    use datafusion::arrow::datatypes::Int64Type;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::physical_plan::collect;
+
+    let mut bs = Vec::new();
+    for (g, kv) in [-0.0_f64, 0.0_f64].into_iter().enumerate() {
+        for b in 0..4usize {
+            let (base, last) = ((b * 4 + g * 100) as i32, b == 3);
+            let kf: ArrayRef = Arc::new(Float64Array::from(vec![kv; 4]));
+            let ord: ArrayRef = Arc::new(Int32Array::from_iter_values(base..base + 4));
+            let a: ArrayRef = Arc::new(BooleanArray::from(vec![true, true, true, !last]));
+            let s: ArrayRef =
+                Arc::new(BooleanArray::from(vec![false, false, false, last]));
+            let cs = [
+                ("kf", kf),
+                ("ord", ord),
+                ("__mr_symbol_a", a),
+                ("__mr_symbol_b", s),
+            ];
+            bs.push(RecordBatch::try_from_iter(cs)?);
+        }
+    }
+    let kf_c: Arc<dyn PhysicalExpr> = Arc::new(Column::new("kf", 0));
+    let ord_c: Arc<dyn PhysicalExpr> = Arc::new(Column::new("ord", 1));
+    let sort = LexOrdering::new([
+        PhysicalSortExpr::new_default(Arc::clone(&kf_c)),
+        PhysicalSortExpr::new_default(Arc::clone(&ord_c)),
+    ])
+    .unwrap();
+    let sc = bs[0].schema();
+    let src = MemorySourceConfig::try_new(&[bs], sc, None)?
+        .try_with_sort_information(vec![sort])?;
+    let mut spec = TestPlanSpec::new(DataSourceExec::from_data_source(src));
+    spec.partition_by = vec![kf_c];
+    spec.order_by = LexOrdering::new([PhysicalSortExpr::new_default(ord_c)]);
+    let a = Pattern::Symbol(Symbol::Named("A".into()));
+    let pat = Pattern::Concat(vec![
+        Pattern::Repetition(Box::new(a), RepetitionQuantifier::OneOrMore),
+        Pattern::Symbol(Symbol::Named("B".into())),
+    ]);
+    spec.pattern = pat.clone();
+    let f =
+        MatchSummaryField::new(0, Arc::new(Field::new("cnt", DataType::Int64, false)));
+    spec.selected_match_summary = Some(vec![ExecutableDirectCountSummary::new(f, None)]);
+    let mut ok = build_test_exec(spec)?;
+    let (sy, st) = (vec!["A".into(), "B".into()], vec!["Static".into(); 2]);
+    ok.bound.display = MatchPlanDisplay::new(pat, sy, st, ok.bound.program.as_ref());
+    let halo = MatchRecognizePatternExec::new(ok.bound.clone(), ok.policy)
+        .with_candidate_start_core_rows(NonZeroUsize::new(4).unwrap());
+    let lim = PatternCompileLimits::default();
+    let pol_raw = PlannedRuntimePolicy::new(&ok.bound, lim, false, false, true);
+    assert!(ok.policy.replay_free_pruning && !halo.policy.replay_free_pruning);
+    assert!(!pol_raw.replay_free_pruning);
+
+    let chk = |out: &[RecordBatch], p: &Arc<dyn ExecutionPlan>| {
+        let mut got = Vec::new();
+        for b in out {
+            got.extend_from_slice(b.column(0).as_primitive::<Int64Type>().values());
+        }
+        let r = p.metrics().and_then(|m| m.sum_by_name("replay_batches"));
+        assert!(got == vec![16, 16] && r.is_some_and(|v| v.as_usize() > 0));
+    };
+    let cfg = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_batch_size(4);
+    let exec: Arc<dyn ExecutionPlan> = Arc::new(
+        MatchRecognizePatternExec::new(ok.bound, pol_raw).with_raw_float_groups(true),
+    );
+    let ws = SessionStateBuilder::new()
+        .with_default_features()
+        .with_config(cfg)
+        .build();
+    chk(&collect(Arc::clone(&exec), ws.task_ctx()).await?, &exec);
+
+    #[cfg(feature = "proto")]
+    {
+        use datafusion_proto::bytes::{
+            physical_plan_from_bytes_with_extension_codec as dec_plan,
+            physical_plan_to_bytes_with_extension_codec as enc_plan,
+        };
+        use datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec;
+        let mut ws = ws;
+        crate::advanced::register_worker_state(&mut ws)?;
+        let codec = DefaultPhysicalExtensionCodec {};
+        let dec = dec_plan(&enc_plan(exec, &codec)?, ws.task_ctx().as_ref(), &codec)?;
+        let d_exec = dec.downcast_ref::<MatchRecognizePatternExec>().unwrap();
+        assert!(d_exec.raw_float_groups && !d_exec.policy.replay_free_pruning);
+        chk(&collect(Arc::clone(&dec), ws.task_ctx()).await?, &dec);
     }
     Ok(())
 }

@@ -770,6 +770,7 @@ impl ExecutablePatternVariant {
         );
         facts.can_retire_ordered_siblings = can_retire_ordered_siblings;
         facts.allow_direct_linear = !compact_paths_disabled;
+        facts.greedy_prefix_mask = greedy_prefix_mask(normalized_pattern, &automaton);
         let (symbol_execution_plan, lane_outcome) =
             SymbolExecutionPlan::try_new_with_relationships(
                 &automaton,
@@ -1009,6 +1010,53 @@ fn strip_groups(mut pattern: &Pattern) -> &Pattern {
         pattern = inner;
     }
     pattern
+}
+
+/// Leading 1-row static symbol bitmask for greedy-prefix patterns (`P{m,} T`,
+/// `m >= 1`, greedy or redundant-possessive unbounded repetition of single
+/// symbols, with no anchors).
+fn greedy_prefix_mask(
+    normalized: &NormalizedPattern,
+    automaton: &CompiledAutomaton,
+) -> u64 {
+    let NormalizedPattern::Ast(root) = normalized else {
+        return 0;
+    };
+    if automaton.has_anchors() || automaton.num_symbols() > u64::BITS as usize {
+        return 0;
+    }
+    let leading = match strip_groups(root) {
+        Pattern::Concat(parts) => parts.first(),
+        other => Some(other),
+    };
+    let Some(Pattern::Repetition(
+        body,
+        RepetitionQuantifier::OneOrMore
+        | RepetitionQuantifier::OneOrMorePossessive
+        | RepetitionQuantifier::AtLeast(1..)
+        | RepetitionQuantifier::AtLeastPossessive(1..),
+    )) = leading.map(strip_groups)
+    else {
+        return 0;
+    };
+    let bit = |pat: &Pattern| -> Option<u64> {
+        let (Pattern::Symbol(Symbol::Named(name))
+        | Pattern::Exclude(Symbol::Named(name))) = strip_groups(pat)
+        else {
+            return None;
+        };
+        let (id, _) = automaton
+            .symbols_iter()
+            .find(|(_, s)| s.eq_ignore_ascii_case(name))?;
+        (id.index() < u64::BITS as usize).then_some(1u64 << id.index())
+    };
+    match strip_groups(body) {
+        Pattern::Alternation(bs) if !bs.is_empty() => bs
+            .iter()
+            .try_fold(0u64, |a, b| Some(a | bit(b)?))
+            .unwrap_or(0),
+        other => bit(other).unwrap_or(0),
+    }
 }
 
 /// Every branch takes one consuming edge at a distinct dispatch rank. The row

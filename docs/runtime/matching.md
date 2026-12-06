@@ -172,6 +172,9 @@ spans (including multi-batch and open partitions), while `LaneRunner` handles
 streaming continuations, unresolved forks, and cycle scans in bounded lanes.
 `disable_compact_paths` forces arena-backed path storage and disables direct-linear
 scan loops, including `ClosedDirectDriver`, while leaving ordinary Lane scans enabled.
+`disable_replay_free_advance` disables replay-free frontier advancement and
+cross-head input pruning on eligible open Lane scans, retaining the full live
+candidate span instead.
 
 Physical construction selects a scan strategy before the candidate begins.
 Pauses resume that strategy's saved continuation; an optimistic Lane capacity

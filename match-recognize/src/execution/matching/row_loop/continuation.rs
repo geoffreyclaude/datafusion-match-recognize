@@ -476,10 +476,35 @@ impl ScanContinuation {
 }
 
 impl ScanFrontiers {
+    #[cfg(test)]
     pub(crate) fn try_new(
         partition_start: AbsoluteRow,
         candidate_start_abs: AbsoluteRow,
         next_unread_abs: AbsoluteRow,
+        required_lookbehind: PhysicalRowCount,
+    ) -> Result<Self> {
+        Self::try_new_with_replay_floor(
+            partition_start,
+            candidate_start_abs,
+            next_unread_abs,
+            candidate_start_abs,
+            None,
+            required_lookbehind,
+        )
+    }
+
+    /// Construct live scan frontiers with an explicit next-start replay floor
+    /// and optional physical input retention floor.
+    ///
+    /// Both no-incumbent and post-incumbent retention floors are clamped by
+    /// `.min(next_unread_abs)` so initial install (`next_unread == candidate_start`)
+    /// always retains the unread candidate start row.
+    pub(crate) fn try_new_with_replay_floor(
+        partition_start: AbsoluteRow,
+        candidate_start_abs: AbsoluteRow,
+        next_unread_abs: AbsoluteRow,
+        replay_start_abs: AbsoluteRow,
+        retention_floor_abs: Option<AbsoluteRow>,
         required_lookbehind: PhysicalRowCount,
     ) -> Result<Self> {
         if candidate_start_abs < partition_start {
@@ -496,7 +521,7 @@ impl ScanFrontiers {
                 candidate_start_abs
             );
         }
-        let replay_start_abs = candidate_start_abs
+        let min_replay = candidate_start_abs
             .checked_add(PhysicalRowCount::new(1))
             .ok_or_else(|| {
                 DataFusionError::ResourcesExhausted(
@@ -504,10 +529,15 @@ impl ScanFrontiers {
                         .to_string(),
                 )
             })?;
-        // Unread and replay positions cannot precede the candidate, so their
-        // lookbehind floors cannot be earlier.
+        let replay_start_abs = replay_start_abs.max(min_replay);
+        // Clamp physical retention by `next_unread_abs` so an unread start row
+        // (`next_unread == candidate_start`) stays retained even when semantic
+        // `replay_start_abs >= candidate_start + 1`.
+        let retention_anchor = retention_floor_abs.map_or(candidate_start_abs, |floor| {
+            floor.max(candidate_start_abs).min(next_unread_abs)
+        });
         let min_retained_input_abs =
-            lookbehind_floor(candidate_start_abs, required_lookbehind, partition_start);
+            lookbehind_floor(retention_anchor, required_lookbehind, partition_start);
 
         Ok(Self {
             candidate_start_abs,
@@ -610,6 +640,30 @@ mod tests {
             } else {
                 assert!(matches!(error, DataFusionError::Internal(_)));
             }
+        }
+    }
+
+    #[test]
+    fn replay_floor_frontiers_clamp_initial_install_and_decouple_retention() {
+        let r = AbsoluteRow::new;
+        for (u, rep, ret, lb, er, et) in [
+            (20, 25, Some(25), 0, 25, 20), // initial install retains unread start
+            (120, 120, Some(120), 3, 120, 117), // advanced floor decouples retention
+            (120, 120, None, 2, 120, 18), // without retention floor keeps start - lookbehind
+        ] {
+            let f = ScanFrontiers::try_new_with_replay_floor(
+                r(10),
+                r(20),
+                r(u),
+                r(rep),
+                ret.map(r),
+                PhysicalRowCount::new(lb),
+            )
+            .unwrap();
+            assert_eq!(
+                (f.replay_start_abs(), f.min_retained_input_abs()),
+                (r(er), r(et))
+            );
         }
     }
 }

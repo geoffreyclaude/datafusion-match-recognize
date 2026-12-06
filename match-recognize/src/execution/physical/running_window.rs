@@ -26,10 +26,9 @@ use std::sync::Arc;
 
 use crate::execution::common::decimal::DecimalAverager;
 use datafusion::arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array,
-    FixedSizeListArray, Float64Array, GenericStringBuilder, Int32Array, Int64Array,
-    LargeListArray, LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray,
-    StringViewArray, StringViewBuilder, StructArray, UInt64Array, new_null_array,
+    Array, ArrayRef, ArrowPrimitiveType, BooleanArray, Decimal128Array, Float64Array,
+    GenericStringBuilder, Int32Array, Int64Array, LargeStringArray, PrimitiveArray,
+    StringArray, StringViewArray, StringViewBuilder, UInt64Array, new_null_array,
 };
 use datafusion::arrow::compute::{cast, concat, concat_batches, take};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Schema, SchemaRef};
@@ -1381,86 +1380,9 @@ fn take_with_carry(
     Ok(take(data.as_ref(), &idx, None)?)
 }
 
-/// Retained keys, navigation values, and lookahead tails must support compact
-/// scalar extraction and `take` without keeping unreferenced payloads.
-fn supports_streaming_compaction(dt: &DataType) -> bool {
-    match dt {
-        DataType::Dictionary(_, _)
-        | DataType::ListView(_)
-        | DataType::LargeListView(_)
-        | DataType::Union(_, _)
-        | DataType::RunEndEncoded(_, _) => false,
-        DataType::Struct(fields) => fields
-            .iter()
-            .all(|f| supports_streaming_compaction(f.data_type())),
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::Map(f, _) => supports_streaming_compaction(f.data_type()),
-        _ => true,
-    }
-}
-
-// `take` copies nested offsets and fixed-width buffers, but byte views still
-// share their old backing buffers. Collect them recursively before retention.
-pub(super) fn compact_array(array: &ArrayRef) -> Result<ArrayRef> {
-    Ok(match array.data_type() {
-        DataType::Utf8View => Arc::new(array.as_string_view().gc()),
-        DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
-        DataType::Struct(fields) => {
-            let a = array.as_struct();
-            Arc::new(StructArray::try_new_with_length(
-                fields.clone(),
-                a.columns()
-                    .iter()
-                    .map(compact_array)
-                    .collect::<Result<_>>()?,
-                a.nulls().cloned(),
-                a.len(),
-            )?)
-        }
-        DataType::List(field) => {
-            let a = array.as_list::<i32>();
-            Arc::new(ListArray::try_new(
-                Arc::clone(field),
-                a.offsets().clone(),
-                compact_array(a.values())?,
-                a.nulls().cloned(),
-            )?)
-        }
-        DataType::LargeList(field) => {
-            let a = array.as_list::<i64>();
-            Arc::new(LargeListArray::try_new(
-                Arc::clone(field),
-                a.offsets().clone(),
-                compact_array(a.values())?,
-                a.nulls().cloned(),
-            )?)
-        }
-        DataType::FixedSizeList(field, size) => {
-            let a = array.as_fixed_size_list();
-            Arc::new(FixedSizeListArray::try_new_with_length(
-                Arc::clone(field),
-                *size,
-                compact_array(a.values())?,
-                a.nulls().cloned(),
-                a.len(),
-            )?)
-        }
-        DataType::Map(field, ordered) => {
-            let a = array.as_map();
-            let entries = compact_array(&(Arc::new(a.entries().clone()) as ArrayRef))?;
-            Arc::new(MapArray::try_new(
-                Arc::clone(field),
-                a.offsets().clone(),
-                entries.as_struct().clone(),
-                a.nulls().cloned(),
-                *ordered,
-            )?)
-        }
-        _ => Arc::clone(array),
-    })
-}
+pub(super) use crate::execution::common::compaction::{
+    compact_array, supports_streaming_compaction,
+};
 
 fn compact_batch(batch: &RecordBatch) -> Result<RecordBatch> {
     let rows = batch.num_rows();

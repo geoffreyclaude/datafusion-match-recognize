@@ -61,6 +61,7 @@ pub(crate) fn match_aware_stream(
         program,
         partition_by_sort_keys: sort_keys,
         retention: partition_retention,
+        replay_free_pruning,
         candidate_start_core_rows,
         output_batch_size,
         flush_threshold,
@@ -81,7 +82,8 @@ pub(crate) fn match_aware_stream(
     };
     let pattern_matcher = PatternMatcher::from_executable(program, &config)
         .with_metrics(&metrics)
-        .with_execution_partition_id(ExecutionPartitionId::new(partition));
+        .with_execution_partition_id(ExecutionPartitionId::new(partition))
+        .with_replay_free_pruning(replay_free_pruning);
     let schema = Arc::clone(program.output_schema());
     let state_memory = Arc::new(
         MemoryConsumer::new(format!("MatchRowLoopState[{partition}]"))
@@ -102,7 +104,7 @@ pub(crate) fn match_aware_stream(
     let output_coalescer =
         OutputCoalescer::try_new_optional(&schema, output_batch_size, &state_memory)?;
     let stream_metrics = metrics.clone();
-    let driver = AwareEngine::try_new(
+    let mut driver = AwareEngine::try_new(
         buffer,
         pattern_matcher,
         program,
@@ -115,6 +117,9 @@ pub(crate) fn match_aware_stream(
         candidate_start_core_rows,
         state_memory,
     )?;
+    if replay_free_pruning {
+        driver.enable_replay_free_pruning();
+    }
     Ok(matcher_stream(
         driver,
         output_coalescer,
@@ -241,6 +246,10 @@ impl AwareEngine {
         })
     }
 
+    pub(in crate::execution) fn enable_replay_free_pruning(&mut self) {
+        self.scan.enable_replay_free_pruning();
+    }
+
     pub(super) async fn advance(&mut self) -> Result<EngineStep> {
         if let Some(batch) = self.output.pop_front() {
             return Ok(EngineStep::Emit(batch));
@@ -304,6 +313,8 @@ impl AwareEngine {
             .min_replay_input_row(prev)?
             .map_or(origin, |floor| floor.min(origin));
         if start < origin {
+            self.metrics.replay_batches.add(1);
+            self.metrics.replay_prepared_rows.add(origin - start);
             #[cfg(test)]
             self.observe_head(Phase::RawRetirement, start, origin, end, head_end);
             let mut retiring = raw.into_retirement(memory);

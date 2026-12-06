@@ -1924,3 +1924,53 @@ async fn parallel_keyed_halo_round_trip() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn replay_free_policy_and_float_partition_round_trip() -> Result<()> {
+    use datafusion::arrow::array::ArrayRef;
+    fn i64a(it: impl IntoIterator<Item = i64>) -> ArrayRef {
+        Arc::new(Int64Array::from_iter_values(it))
+    }
+    let mut bs = Vec::with_capacity(3);
+    for b in 0..3usize {
+        let r = b * 8192..(b + 1) * 8192;
+        let f: ArrayRef = Arc::new(Float64Array::from_iter_values(
+            r.clone().map(|i| if i == 0 { -0.0 } else { 0.0 }),
+        ));
+        let t = i64a(r.clone().map(|i| i as i64));
+        let v = i64a(r.map(|i| i64::from(i != 20000) + i64::from(i == 24575)));
+        let c = [("kf", f), ("ts", t), ("v", v)];
+        bs.push(RecordBatch::try_from_iter(c)?);
+    }
+    let coord = build_sql_ctx(MatchRecognizeConfig::default(), 1)?;
+    let ord = vec![vec![col("ts").sort(true, false)]];
+    let tbl = MemTable::try_new(bs[0].schema(), vec![bs])?.with_sort_order(ord);
+    coord.register_table("stream_f", Arc::new(tbl))?;
+    let conv = DefaultPhysicalProtoConverter {};
+    for (lbl, part) in [("unpart", ""), ("float_part", "PARTITION BY kf ")] {
+        let sql = format!(
+            "SELECT cnt FROM stream_f MATCH_RECOGNIZE ({part}ORDER BY ts \
+             MEASURES COUNT(*) AS cnt ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW \
+             PATTERN (A+ B) DEFINE A AS v = 1, B AS v = 2)"
+        );
+        let plan = coord.sql(&sql).await?.create_physical_plan().await?;
+        for off in [false, true] {
+            let mut mr = MatchRecognizeConfig::default();
+            mr.diagnostics.disable_replay_free_advance = off;
+            let w = build_worker_task_ctx(mr, 1)?;
+            let dec = round_trip_with(Arc::clone(&plan), w.as_ref(), &conv)?;
+            assert_tree_property_parity(&plan, &dec, lbl);
+            let out = collect(Arc::clone(&dec), w).await?;
+            assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            let mut reps = 0;
+            let _ = dec.apply(|n| {
+                if let Some(m) = n.metrics() {
+                    reps += m.sum_by_name("replay_batches").map_or(0, |v| v.as_usize());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
+            assert_eq!(reps > 0, off, "{lbl} off={off}");
+        }
+    }
+    Ok(())
+}

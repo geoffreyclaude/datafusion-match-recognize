@@ -374,6 +374,7 @@ fn execute_test_stream(
         program,
         partition_by_sort_keys,
         retention,
+        replay_free_pruning: false,
         candidate_start_core_rows: None,
         output_batch_size: options.output_batch_size,
         flush_threshold: options.flush_threshold,

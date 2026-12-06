@@ -170,7 +170,16 @@ fn begin_test_candidate(
     candidate_start: AbsoluteRow,
     provider_end: AbsoluteRow,
 ) -> datafusion::common::Result<()> {
-    context.begin_continuation(candidate_start, AbsoluteRow::ZERO, provider_end, 0, false)
+    context
+        .begin_continuation(
+            candidate_start,
+            AbsoluteRow::ZERO,
+            provider_end,
+            0,
+            false,
+            false,
+        )
+        .map(|_| ())
 }
 
 fn bind_test_partition(context: &mut ScanContext, partition_id: MatchPartitionId) {
@@ -236,6 +245,7 @@ impl LiveContextBuilder {
                 provider_end,
                 max_prev_offset,
                 final_flush,
+                false,
             )
             .unwrap();
         self.context
@@ -320,7 +330,7 @@ pub(super) fn live_head_binding_context() -> ScanContext {
             false,
         );
     context.scan_state.current_row = 11;
-    context.checkpoint_continuation().unwrap();
+    context.checkpoint_continuation(false).unwrap();
     context
 }
 
@@ -526,7 +536,7 @@ fn live_end_anchor_retains_candidate_representative() {
         );
     context.scan_state.current_row = 15;
     begin_test_transitions(&mut context, 1, 0);
-    context.checkpoint_continuation().unwrap();
+    context.checkpoint_continuation(false).unwrap();
 
     assert_eq!(
         context

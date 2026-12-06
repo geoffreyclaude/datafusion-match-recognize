@@ -21,7 +21,9 @@ use datafusion::common::{DataFusionError, Result};
 use super::direct_payload::{DirectRouteCounters, DirectRow};
 use super::ir::LaneScanProgram;
 use super::selection::commit_scratch_transition;
-use super::state::{DirectScan, LaneScanState, is_lane_capacity_miss};
+use super::state::{
+    DirectScan, LaneReplayFloorMode, LaneScanState, is_lane_capacity_miss,
+};
 use crate::execution::common::coordinates::absolute_row_from_usize;
 use crate::execution::common::progress::ComputeStep;
 use crate::execution::common::progress::{COARSE_WORK_BATCH_SIZE, CoarseWorkCounter};
@@ -103,6 +105,26 @@ pub(crate) fn start_local_candidate_scan<'a, 'ctx>(
         .ctx
         .resources_mut()
         .prepare_lane_scan(program, match_start)?;
+    if !matcher.program.config().replay_free_advance_disabled {
+        let mode = if matcher.program.is_mandatory_start_anchor_prunable()
+            && program.requires_partition_start()
+            && !program.requires_partition_end()
+        {
+            LaneReplayFloorMode::MandatoryStartAnchor
+        } else if matcher.program.is_purely_static_skippable()
+            && program.greedy_prefix_mask != 0
+        {
+            LaneReplayFloorMode::GreedyPrefix {
+                prefix_mask: program.greedy_prefix_mask,
+                prefix_intact: true,
+            }
+        } else {
+            LaneReplayFloorMode::Disabled
+        };
+        if let Some(lane) = session.ctx.resources_mut().lane_scan.as_mut() {
+            lane.set_replay_floor_mode(mode);
+        }
+    }
     session
         .ctx
         .scan_state
@@ -221,6 +243,22 @@ impl LaneRunner<'_, '_, '_> {
             }
             let masks = self.evaluate_symbols()?;
             self.run_row(masks, candidate_bound)?;
+            if current_row < self.coordinates.partition_len {
+                let absolute_row = absolute_row_from_usize(
+                    self.coordinates
+                        .provider_origin
+                        .checked_add(current_row)
+                        .ok_or_else(|| exhausted("transition row"))?,
+                    "lane replay floor row",
+                )?;
+                self.session
+                    .ctx
+                    .resources_mut()
+                    .lane_scan
+                    .as_mut()
+                    .expect("lane state exists")
+                    .record_consumed_row_for_replay_floor(absolute_row, masks.eligible)?;
+            }
             if self
                 .session
                 .ctx

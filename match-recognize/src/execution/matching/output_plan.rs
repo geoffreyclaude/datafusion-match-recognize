@@ -324,7 +324,6 @@ impl ExecutableDirectCountSummary {
         }
     }
 
-    #[cfg(feature = "proto")]
     pub(crate) const fn value(&self) -> &SelectedValue {
         &self.value
     }

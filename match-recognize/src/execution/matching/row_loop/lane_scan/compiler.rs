@@ -47,6 +47,7 @@ pub(crate) struct LaneSessionFacts {
     state_complete: bool,
     pub(in crate::execution::matching::row_loop) can_retire_ordered_siblings: bool,
     pub(in crate::execution::matching::row_loop) allow_direct_linear: bool,
+    pub(in crate::execution::matching::row_loop) greedy_prefix_mask: u64,
     has_lookahead_defines: bool,
 }
 
@@ -67,6 +68,7 @@ impl LaneSessionFacts {
                 && !has_labeled_position_tracking,
             can_retire_ordered_siblings: false,
             allow_direct_linear: true,
+            greedy_prefix_mask: 0,
             has_lookahead_defines,
         }
     }
@@ -79,6 +81,7 @@ impl LaneSessionFacts {
             tier: VmTier::Compact,
             can_retire_ordered_siblings: false,
             allow_direct_linear: true,
+            greedy_prefix_mask: 0,
             state_complete: true,
             has_lookahead_defines: false,
         }
@@ -355,6 +358,11 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
     {
         return Ok(Err(LaneRejection::Capacity));
     }
+    let exact_capacity = !optimistic_history
+        && (!graph.can_fork
+            || (facts.register_words == 0
+                && navigation_words == 0
+                && live_lanes >= graph.static_live_lanes));
     let capacity = LaneCapacity {
         live_lanes,
         path_runs_per_lane: graph.path_runs_per_lane,
@@ -424,6 +432,8 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
         cycles: graph.cycle_words.into_boxed_slice(),
         capacity,
         optimistic_history,
+        exact_capacity,
+        greedy_prefix_mask: facts.greedy_prefix_mask,
 
         initial_registers: facts.initial_registers,
         register_words: facts.register_words,

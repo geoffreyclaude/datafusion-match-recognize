@@ -1230,6 +1230,7 @@ fn resume_uses_the_thread_tier_owned_by_the_continuation() {
         AbsoluteRow::new(1),
         0,
         false,
+        false,
     )
     .unwrap();
 
