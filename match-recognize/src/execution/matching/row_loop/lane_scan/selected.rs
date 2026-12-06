@@ -15,7 +15,9 @@
 
 //! Borrowed selected history shared by Lane scanners and output publication.
 
-use super::{LaneScanProgram, SymbolFacts, path::LanePathRun};
+use super::{
+    LaneScanProgram, SymbolFacts, path::LanePathRun, state::PreFoldedReductions,
+};
 use crate::core::{AbsoluteRow, PhysicalRowCount, SymbolId};
 use crate::execution::matching::ResolvedAfterMatchSkip;
 use crate::execution::matching::graph::ordered_transitions::OrderedTransitionEdge;
@@ -36,6 +38,8 @@ pub(crate) struct LaneSelectedRuns<'a> {
 pub(crate) struct CompactSelection<'a> {
     pub(crate) runs: Option<LaneSelectedRuns<'a>>,
     captures: Option<&'a SymbolCaptures>,
+    pub(crate) pre_folded: Option<PreFoldedReductions<'a>>,
+    pub(crate) allow_pruned_start: bool,
     pub(crate) start: AbsoluteRow,
     pub(crate) end: AbsoluteRow,
     pub(crate) acceptance: AbsoluteRow,
@@ -132,6 +136,8 @@ impl<'a> CompactSelection<'a> {
             expected_steps,
             runs: None,
             captures,
+            pre_folded: None,
+            allow_pruned_start: false,
         })
     }
 

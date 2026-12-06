@@ -20,16 +20,37 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use datafusion::arrow::array::{Array, ArrayRef};
+use datafusion::arrow::compute::interleave;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 
+use crate::execution::common::compaction::compact_array;
+use crate::execution::common::memory::reserved_vec;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::matching::{
     PartitionKeyBatch, PartitionKeyRows, key_memory_overflow,
 };
+use crate::execution::storage::collection::gathered_schema_bytes;
+
+/// Distinguishes a live history batch from the detached pinned-rows batch so
+/// `group_bounds`/`key_rows`/`partition_end` never misindex `batches`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum HistoryBatchRef {
+    Live(usize),
+    Pinned,
+}
+
+struct PinnedRows {
+    batch: Option<RecordBatch>,
+    columns: Box<[usize]>,
+    row_ids: Box<[usize]>,
+    // Declared last so arrays and slices drop before releasing the lease.
+    memory: MemoryReservation,
+}
 
 /// Whole input batches retained with absolute row coordinates and memory
 /// accounting.
@@ -38,6 +59,8 @@ pub struct SharedHistoryBuffer {
     schema: SchemaRef,
     /// Batches and their absolute starting row indices.
     batches: VecDeque<HistoryBatch>,
+    /// Compact detached rows preserved across batch evictions.
+    pinned: PinnedRows,
     /// Total rows appended since stream start. This never decreases.
     total_rows_appended: usize,
     /// Accounts retained slot capacity and serves as the consumer template for
@@ -61,9 +84,16 @@ struct HistoryBatch {
 impl SharedHistoryBuffer {
     /// Create a new shared history buffer.
     pub fn new(schema: SchemaRef, reservation: MemoryReservation) -> Self {
+        let pinned = PinnedRows {
+            batch: None,
+            columns: Box::default(),
+            row_ids: Box::default(),
+            memory: reservation.new_empty(),
+        };
         Self {
             schema,
             batches: VecDeque::new(),
+            pinned,
             total_rows_appended: 0,
             reservation,
         }
@@ -78,8 +108,9 @@ impl SharedHistoryBuffer {
             return Ok(());
         }
         let memory = self.admit_input(&batch, false)?;
+        use datafusion::arrow::datatypes::Schema;
         let keys = RecordBatch::try_new_with_options(
-            Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+            Arc::new(Schema::empty()),
             Vec::new(),
             &datafusion::arrow::record_batch::RecordBatchOptions::new()
                 .with_row_count(Some(batch.num_rows())),
@@ -144,7 +175,7 @@ impl SharedHistoryBuffer {
     ) -> Result<()> {
         let handles = batch
             .num_columns()
-            .checked_mul(size_of::<datafusion::arrow::array::ArrayRef>())
+            .checked_mul(size_of::<ArrayRef>())
             .ok_or_else(key_memory_overflow)?;
         let mut counter = RecordBatchMemoryCounter::new();
         let array_bytes = if shared {
@@ -242,7 +273,7 @@ impl SharedHistoryBuffer {
         self.total_rows_appended
     }
 
-    pub(super) fn schema(&self) -> &SchemaRef {
+    pub(crate) fn schema(&self) -> &SchemaRef {
         &self.schema
     }
 
@@ -270,6 +301,105 @@ impl SharedHistoryBuffer {
 
     pub(crate) fn batch(&self, index: usize) -> &RecordBatch {
         &self.batches[index].batch
+    }
+
+    pub(crate) fn contains_row(&self, row: usize) -> bool {
+        (row >= self.head_index() && row < self.total_rows_appended)
+            || self.pinned.row_ids.binary_search(&row).is_ok()
+    }
+
+    pub(crate) fn locate_any(&self, row: usize) -> Result<(HistoryBatchRef, usize)> {
+        if row < self.head_index()
+            && let Ok(pos) = self.pinned.row_ids.binary_search(&row)
+        {
+            return Ok((HistoryBatchRef::Pinned, pos));
+        }
+        self.locate(row).map(|(i, l)| (HistoryBatchRef::Live(i), l))
+    }
+
+    pub(crate) fn column_any(
+        &self,
+        batch: HistoryBatchRef,
+        col: usize,
+    ) -> Result<&ArrayRef> {
+        let arr = match batch {
+            HistoryBatchRef::Live(i) => self.batches[i].batch.columns().get(col),
+            HistoryBatchRef::Pinned => self.pinned.batch.as_ref().and_then(|b| {
+                self.pinned
+                    .columns
+                    .binary_search(&col)
+                    .ok()
+                    .map(|p| b.column(p))
+            }),
+        };
+        arr.ok_or_else(|| DataFusionError::Internal(format!("missing column {col}")))
+    }
+
+    /// Exclusive end row of the batch prefix `prune_chunk` would evict under `min_row`.
+    pub(crate) fn evict_end(&self, min_row: usize) -> Option<usize> {
+        self.batches
+            .iter()
+            .take_while(|b| b.end_row <= min_row)
+            .last()
+            .map(|b| b.end_row)
+    }
+
+    /// Sync compacted pinned rows before evicting expiring batches. Builds and
+    /// reserves the replacement before swapping so OOM leaves existing state intact.
+    pub(crate) fn sync_pinned_rows(
+        &mut self,
+        rows: &[usize],
+        cols: &[usize],
+    ) -> Result<()> {
+        debug_assert!(rows.windows(2).all(|w| w[0] < w[1]));
+        debug_assert!(cols.windows(2).all(|w| w[0] < w[1]));
+        if rows.is_empty() || cols.is_empty() {
+            if !self.pinned.row_ids.is_empty() {
+                self.pinned.batch = None;
+                self.pinned.columns = Box::default();
+                self.pinned.row_ids = Box::default();
+                self.pinned.memory.free();
+            }
+            return Ok(());
+        }
+        if self.pinned.row_ids.as_ref() == rows && self.pinned.columns.as_ref() == cols {
+            return Ok(());
+        }
+        let new_memory = self.reservation.new_empty();
+        let mut sources = Vec::new();
+        let mut indices = reserved_vec(rows.len(), &new_memory, "pinned indices")?;
+        for &row in rows {
+            let (src, local) = self.locate_any(row)?;
+            let idx = sources.iter().position(|&b| b == src).unwrap_or_else(|| {
+                sources.push(src);
+                sources.len() - 1
+            });
+            indices.push((idx, local));
+        }
+        let schema = Arc::new(self.schema.project(cols)?);
+        let mut arrays = Vec::with_capacity(cols.len());
+        let mut col_srcs = Vec::with_capacity(sources.len());
+        for &col in cols {
+            col_srcs.clear();
+            for &src in &sources {
+                col_srcs.push(self.column_any(src, col)?.as_ref());
+            }
+            let arr = compact_array(&interleave(&col_srcs, &indices)?)?;
+            new_memory.try_grow(arr.get_array_memory_size())?;
+            arrays.push(arr);
+        }
+        drop(indices);
+        let batch = RecordBatch::try_new(schema, arrays)?;
+        let meta = gathered_schema_bytes(batch.schema().as_ref())?
+            .checked_add((rows.len() + cols.len()) * size_of::<usize>())
+            .ok_or_else(key_memory_overflow)?;
+        Self::resize_input_admission(&batch, &new_memory, false)?;
+        new_memory.try_grow(meta)?;
+        self.pinned.batch = Some(batch);
+        self.pinned.columns = cols.into();
+        self.pinned.row_ids = rows.into();
+        self.pinned.memory = new_memory;
+        Ok(())
     }
 
     pub(crate) fn group_bounds(
@@ -794,6 +924,36 @@ mod tests {
             shared_cap
         );
         drop(admitted);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_pinned_rows_noop_oom_rollback_and_clear() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8192));
+        let mut h = SharedHistoryBuffer::new(
+            Arc::clone(&schema),
+            MemoryConsumer::new("pinned").register(&pool),
+        );
+        h.append(make_batch(&schema, 0..4))?;
+        h.append(make_batch(&schema, 4..8))?;
+        h.sync_pinned_rows(&[1], &[0])?;
+        h.prune(4);
+        let ptr = Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0));
+        let before = pool.reserved();
+        assert!(before > 0 && h.contains_row(1) && !h.contains_row(2));
+        h.sync_pinned_rows(&[1], &[0])?;
+        assert_eq!(Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0)), ptr);
+        let fill = MemoryConsumer::new("fill").register(&pool);
+        fill.try_grow(8192 - before)?;
+        assert!(h.sync_pinned_rows(&[1, 5], &[0]).is_err());
+        assert_eq!(h.pinned.row_ids.as_ref(), &[1]);
+        assert_eq!(Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0)), ptr);
+        assert_eq!(h.batches.len(), 1);
+        drop(fill);
+        h.sync_pinned_rows(&[], &[])?;
+        h.prune(8);
         assert_eq!(pool.reserved(), 0);
         Ok(())
     }

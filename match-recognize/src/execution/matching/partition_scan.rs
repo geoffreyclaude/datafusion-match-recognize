@@ -55,6 +55,7 @@ use crate::execution::storage::accumulator::MatchAccumulator;
 use crate::execution::storage::buffer::PhysicalHeadEnd;
 use crate::execution::storage::buffer::{HeadPartitions, HeadSegment, SegmentCursor};
 use crate::execution::storage::collection::BatchCollection;
+use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 
 fn candidate_end_row(
     core_rows: Option<NonZeroUsize>,
@@ -97,8 +98,7 @@ pub(in crate::execution) struct PreparedPartitions {
 /// Mutable runtime collaborators used while processing a batch.
 pub(crate) struct ComputeRuntime<'a> {
     pub(crate) pattern_matcher: &'a mut PatternMatcher,
-    pub(crate) history_buffer:
-        Option<&'a crate::execution::storage::history_buffer::SharedHistoryBuffer>,
+    pub(crate) history_buffer: Option<&'a SharedHistoryBuffer>,
     pub(crate) metrics: &'a PatternMetrics,
     pub(crate) pending_output: &'a mut PendingOutput,
 }
@@ -127,7 +127,7 @@ pub(in crate::execution) struct PartitionScan {
     flush_threshold: usize,
     yield_policy: crate::config::YieldPolicy,
     has_partition_by: bool,
-    replay_free_pruning: bool,
+    pub(in crate::execution) replay_free_pruning: bool,
     candidate_start_core_rows: Option<NonZeroUsize>,
     accumulator: MatchAccumulator,
 }
@@ -207,6 +207,78 @@ impl PartitionScan {
         self.replay_free_pruning = true;
     }
 
+    pub(in crate::execution) fn min_scan_retained_input_row(
+        &self,
+        max_prev_offset: usize,
+    ) -> Result<Option<usize>> {
+        let a = self.accumulator.min_unfinalized_presence_row()?;
+        let b = self.min_replay_input_row(max_prev_offset)?;
+        Ok(a.into_iter().chain(b).min())
+    }
+
+    /// Flush buffered matches referencing `< evict_end`, fold active reductions,
+    /// and sync compacted pinned rows (skipped during a selected-output transaction).
+    pub(in crate::execution) fn prepare_history_eviction(
+        &mut self,
+        history: &mut SharedHistoryBuffer,
+        scan_floor: usize,
+        end: usize,
+        matcher: &PatternMatcher,
+        metrics: &PatternMetrics,
+        pending_output: &mut PendingOutput,
+    ) -> Result<()> {
+        if self
+            .current_scan()
+            .is_some_and(|s| s.selected_output.is_some())
+        {
+            return Ok(());
+        }
+        let Some(evict_end) = history.evict_end(scan_floor) else {
+            if self.accumulator.min_buffered_row().is_none()
+                && self
+                    .current_scan()
+                    .is_none_or(|s| !s.lane_candidate_is_live())
+            {
+                history.sync_pinned_rows(&[], &[])?;
+            }
+            return Ok(());
+        };
+        if self
+            .accumulator
+            .min_buffered_row()
+            .is_some_and(|r| r < evict_end)
+        {
+            let empty = BatchCollection::empty(Arc::clone(history.schema()));
+            Self::flush_pending_output(
+                &mut self.accumulator,
+                self.scratch.as_deref_mut(),
+                matcher,
+                &empty,
+                end,
+                Some(history),
+                metrics,
+                pending_output,
+            )?;
+        }
+        let cols = self.accumulator.pinned_input_columns();
+        let rows = match self
+            .scratch
+            .as_deref_mut()
+            .filter(|s| s.partition.logical.is_some())
+            .and_then(|s| s.lane_scan.as_mut())
+            .filter(|l| l.candidate_is_live())
+        {
+            Some(l) => l.prepare_eviction(
+                self.accumulator.direct_summaries(),
+                history,
+                evict_end,
+                !cols.is_empty(),
+            )?,
+            None => Vec::new(),
+        };
+        history.sync_pinned_rows(&rows, &cols)
+    }
+
     pub(crate) fn set_yield_policy(&mut self, policy: crate::config::YieldPolicy) {
         self.yield_policy = policy;
     }
@@ -227,8 +299,7 @@ impl PartitionScan {
     ) -> Result<Option<usize>> {
         Ok([
             self.accumulator.min_buffered_row(),
-            self.accumulator.min_unfinalized_presence_row()?,
-            self.min_replay_input_row(max_prev_offset)?,
+            self.min_scan_retained_input_row(max_prev_offset)?,
         ]
         .into_iter()
         .flatten()
@@ -254,9 +325,7 @@ impl PartitionScan {
         pattern_matcher: &PatternMatcher,
         batch_collection: &BatchCollection,
         global_offset: usize,
-        history_buffer: Option<
-            &crate::execution::storage::history_buffer::SharedHistoryBuffer,
-        >,
+        history_buffer: Option<&SharedHistoryBuffer>,
         metrics: &PatternMetrics,
         pending_output: &mut PendingOutput,
     ) -> Result<()> {

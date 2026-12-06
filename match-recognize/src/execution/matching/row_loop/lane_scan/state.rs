@@ -21,11 +21,15 @@ use super::path::LanePathCursor;
 use super::path::LanePathRun;
 use crate::core::AbsoluteRow;
 use crate::core::PhysicalRowCount;
+use crate::core::SymbolId;
+use crate::execution::matching::ExecutableDirectCountSummary;
 use crate::execution::matching::graph::fallible_vec::filled;
 use crate::execution::matching::path::compact_path_node;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
 use crate::execution::matching::selection::AcceptingCandidate;
 use crate::execution::matching::selection::BestMatch;
+use crate::execution::storage::ReductionCarry;
+use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use crate::nfa::AutomatonStateId;
 use datafusion::common::DataFusionError;
 use datafusion::common::Result;
@@ -77,6 +81,131 @@ fn capacity_error(detail: &'static str) -> DataFusionError {
     DataFusionError::External(Box::new(LaneCapacityMiss { detail }))
 }
 
+/// Borrowed pre-folded reduction carries for the elected incumbent lane.
+#[derive(Clone, Copy)]
+pub(crate) struct PreFoldedReductions<'a>(AbsoluteRow, &'a [usize], &'a [ReductionCarry]);
+
+impl PreFoldedReductions<'_> {
+    pub(crate) fn get(&self, idx: usize) -> Option<(AbsoluteRow, ReductionCarry)> {
+        self.1.binary_search(&idx).ok().map(|p| (self.0, self.2[p]))
+    }
+}
+
+/// Lazily allocated per-lane reduction carries populated only on batch eviction.
+struct LaneReductionCarries {
+    summary_indices: Box<[usize]>,
+    folded_through: Box<[AbsoluteRow]>,
+    carries: Box<[ReductionCarry]>,
+    // Declared last so boxed slices drop before releasing the reservation.
+    memory: MemoryReservation,
+}
+
+impl LaneReductionCarries {
+    fn try_new(
+        slots: usize,
+        start: AbsoluteRow,
+        summaries: &[ExecutableDirectCountSummary],
+        mem: &MemoryReservation,
+    ) -> Result<Option<Self>> {
+        let (mut indices, mut init) = (Vec::new(), Vec::new());
+        for (i, s) in summaries.iter().enumerate() {
+            if let Some(spec) = s.reduction().filter(|r| r.managed_aggregate.is_none()) {
+                indices.push(i);
+                init.push(ReductionCarry::initial(spec)?);
+            }
+        }
+        let w = indices.len();
+        if w == 0 {
+            return Ok(None);
+        }
+        let total = slots.checked_mul(w).ok_or_else(|| exhausted("carries"))?;
+        let bytes = w
+            .checked_mul(size_of::<usize>())
+            .and_then(|b| b.checked_add(slots.checked_mul(size_of::<AbsoluteRow>())?))
+            .and_then(|b| b.checked_add(total.checked_mul(size_of::<ReductionCarry>())?))
+            .ok_or_else(|| exhausted("carry bytes"))?;
+        let memory = mem.new_empty();
+        memory.try_resize(bytes)?;
+        let folded_through = filled(slots, start, "carry cursors")?.into_boxed_slice();
+        let mut carries = filled(total, init[0], "carries")?;
+        for c in carries.chunks_exact_mut(w) {
+            c.copy_from_slice(&init);
+        }
+        Ok(Some(Self {
+            summary_indices: indices.into_boxed_slice(),
+            folded_through,
+            carries: carries.into_boxed_slice(),
+            memory,
+        }))
+    }
+
+    fn copy_slot(&mut self, src: usize, dst: usize) {
+        let w = self.summary_indices.len();
+        self.folded_through[dst] = self.folded_through[src];
+        self.carries.copy_within(src * w..(src + 1) * w, dst * w);
+    }
+
+    fn slot_view(&self, slot: usize) -> PreFoldedReductions<'_> {
+        let w = self.summary_indices.len();
+        let cs = &self.carries[slot * w..(slot + 1) * w];
+        PreFoldedReductions(self.folded_through[slot], &self.summary_indices, cs)
+    }
+
+    fn fold_slot(
+        &mut self,
+        slot: usize,
+        program: &LaneScanProgram,
+        runs: &[LanePathRun],
+        target_end: AbsoluteRow,
+        summaries: &[ExecutableDirectCountSummary],
+        history: &SharedHistoryBuffer,
+    ) -> Result<()> {
+        let (from, target) = (self.folded_through[slot].as_u64(), target_end.as_u64());
+        if from >= target {
+            return Ok(());
+        }
+        debug_assert!(target <= usize::MAX as u64);
+        let w = self.summary_indices.len();
+        let carries = &mut self.carries[slot * w..(slot + 1) * w];
+        for run in runs {
+            let rs = run.first_row().as_u64();
+            let re = rs + run.steps().as_u64();
+            if re <= from || rs >= target {
+                continue;
+            }
+            let (lo, hi) = (from.max(rs), target.min(re));
+            let (edge0, period) = run.edge_and_period(program, lo - rs)?;
+            let (mut at, hi_u) = (lo as usize, hi as usize);
+            while at < hi_u {
+                let (b, loc) = history.locate(at)?;
+                let batch = history.batch(b);
+                let n = (hi_u - at).min(batch.num_rows() - loc);
+                let mut fold = |sym, off, len| -> Result<()> {
+                    for (&i, c) in self.summary_indices.iter().zip(&mut *carries) {
+                        let s = &summaries[i];
+                        if s.symbol_id().is_none_or(|id| id == sym) {
+                            let col = batch.column(s.input_column().expect("reduction"));
+                            c.update(s, col, off, len, &self.memory)?;
+                        }
+                    }
+                    Ok(())
+                };
+                if period == 1 {
+                    fold(edge0.symbol_id, loc, n)?;
+                } else {
+                    for o in 0..n {
+                        let rel = (at + o) as u64 - rs;
+                        fold(run.edge_and_period(program, rel)?.0.symbol_id, loc + o, 1)?;
+                    }
+                }
+                at += n;
+            }
+        }
+        self.folded_through[slot] = target_end;
+        Ok(())
+    }
+}
+
 /// Pool-accounted state for one candidate scan.
 ///
 /// Successors are staged in the inactive bank and cannot become active until
@@ -90,7 +219,8 @@ pub(crate) struct LaneScanState {
     navigation_words: usize,
     pub(crate) lanes: Box<[LaneState]>,
     pub(crate) histories: Box<[LanePathRun]>,
-    _memory: MemoryReservation,
+    reduction_carries: Option<LaneReductionCarries>,
+    memory: MemoryReservation,
     // An idle lane still owns encoded tables after active_variant/cache eviction.
     runtime_memory: Option<Arc<MemoryReservation>>,
     pub(crate) candidate_start: Option<AbsoluteRow>,
@@ -155,6 +285,7 @@ impl LaneScanState {
         self.active_len = 0;
         self.next_len = 0;
         self.incumbent = None;
+        self.reduction_carries = None;
         self.replay_floor_mode = LaneReplayFloorMode::Disabled;
         self.replay_floor = None;
     }
@@ -288,7 +419,8 @@ impl LaneScanState {
             registers,
             navigation,
             histories,
-            _memory: memory,
+            reduction_carries: None,
+            memory,
             runtime_memory: None,
             candidate_start: None,
             active_bank: 0,
@@ -309,6 +441,7 @@ impl LaneScanState {
         self.next_len = 0;
         self.incumbent = None;
         self.incumbent_slot = self.lanes.len() - 1;
+        self.reduction_carries = None;
         self.replay_floor_mode = LaneReplayFloorMode::Disabled;
         self.replay_floor = None;
     }
@@ -383,13 +516,85 @@ impl LaneScanState {
                 "selected Lane lost its incumbent"
             )
         })?;
-        super::CompactSelection::try_new(
+        let mut sel = super::CompactSelection::try_new(
             &self.program,
             self.view(self.incumbent_slot).history,
             winner.best_match.match_start_row,
             winner.end_row,
             winner.best_match.row,
-        )
+        )?;
+        sel.pre_folded = self
+            .reduction_carries
+            .as_ref()
+            .map(|c| c.slot_view(self.incumbent_slot));
+        Ok(sel)
+    }
+
+    /// Fold live-lane and incumbent reductions over expiring rows `< evict_end`
+    /// and collect sorted, deduplicated rows `< evict_end` needed by pinned output.
+    pub(crate) fn prepare_eviction(
+        &mut self,
+        summaries: &[ExecutableDirectCountSummary],
+        history: &SharedHistoryBuffer,
+        evict_end: usize,
+        need_pinned: bool,
+    ) -> Result<Vec<usize>> {
+        let Some(start) = self.candidate_start else {
+            return Ok(Vec::new());
+        };
+        if self.reduction_carries.is_none() {
+            let n = self.lanes.len();
+            self.reduction_carries =
+                LaneReductionCarries::try_new(n, start, summaries, &self.memory)?;
+        }
+        let evict_u64 = evict_end as u64;
+        let mut rows = Vec::new();
+        if need_pinned {
+            for r in [Some(start), self.incumbent.map(|i| i.end_row)]
+                .into_iter()
+                .flatten()
+            {
+                if r.as_u64() < evict_u64 {
+                    rows.push(r.as_u64() as usize);
+                }
+            }
+        }
+        let base = self.active_bank * self.program.capacity.live_lanes;
+        let stride = self.program.capacity.path_runs_per_lane;
+        let evict_abs = AbsoluteRow::new(evict_u64);
+        for slot in (base..base + self.active_len)
+            .chain(self.incumbent.map(|_| self.incumbent_slot))
+        {
+            let len = self.lanes[slot].history_runs as usize;
+            let runs = &self.histories[slot * stride..slot * stride + len];
+            if let Some(c) = self.reduction_carries.as_mut() {
+                let end = runs.last().map_or(start, |l| {
+                    AbsoluteRow::new(l.first_row().as_u64() + l.steps().as_u64())
+                });
+                c.fold_slot(
+                    slot,
+                    &self.program,
+                    runs,
+                    end.min(evict_abs),
+                    summaries,
+                    history,
+                )?;
+            }
+            if need_pinned {
+                for s in summaries {
+                    if let (Some(e), Some(sym)) = (s.edge(), s.symbol_id())
+                        && let Some(r) =
+                            symbol_edge_row(&self.program, runs, sym, e.last)?
+                        && r < evict_u64
+                    {
+                        rows.push(r as usize);
+                    }
+                }
+            }
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        Ok(rows)
     }
 
     pub(crate) fn incumbent_path(
@@ -560,6 +765,9 @@ impl LaneScanState {
                 self.histories
                     .copy_within(from + first..from + end, to + first);
                 self.copy_payload(active, reserve);
+                if let Some(carries) = &mut self.reduction_carries {
+                    carries.copy_slot(active, reserve);
+                }
                 self.lanes[reserve] = lane;
             }
             self.incumbent = Some(receipt);
@@ -789,6 +997,9 @@ impl LaneScanState {
         let history = self.history_range(source);
         let runs = lane.history_runs as usize;
         self.copy_payload(source, destination);
+        if let Some(carries) = &mut self.reduction_carries {
+            carries.copy_slot(source, destination);
+        }
         if runs != 0 {
             self.histories.copy_within(
                 history.start..history.start + runs,
@@ -797,4 +1008,26 @@ impl LaneScanState {
         }
         self.lanes[destination] = lane;
     }
+}
+
+fn symbol_edge_row(
+    program: &LaneScanProgram,
+    runs: &[LanePathRun],
+    sym: SymbolId,
+    last: bool,
+) -> Result<Option<u64>> {
+    for i in 0..runs.len() {
+        let run = runs[if last { runs.len() - 1 - i } else { i }];
+        let steps = run.steps().as_u64();
+        if steps == 0 {
+            continue;
+        }
+        for step in 0..run.edge_and_period(program, 0)?.1.min(steps) {
+            let off = if last { steps - 1 - step } else { step };
+            if run.edge_and_period(program, off)?.0.symbol_id == sym {
+                return Ok(Some(run.first_row().as_u64() + off));
+            }
+        }
+    }
+    Ok(None)
 }

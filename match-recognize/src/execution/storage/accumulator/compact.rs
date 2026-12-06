@@ -134,9 +134,19 @@ impl MatchAccumulator {
         emission: &MatchEmissionContext<'_>,
         completed: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<CompactMatchPreparation> {
-        let zero_history = self.supports_zero_history_count_output();
-        let (match_number, physical_steps) =
-            self.validate_compact_emission(match_id, selected, emission, zero_history)?;
+        let no_history_row = !self.output.needs_input_gather()
+            && !self.output.needs_compact_classifier()
+            && matches!(
+                &self.finalizer,
+                OutputFinalizerRuntime::DirectCounts { summaries, .. }
+                    if summaries.iter().all(|s| s.edge().is_none())
+            );
+        let (match_number, physical_steps) = self.validate_compact_emission(
+            match_id,
+            selected,
+            emission,
+            selected.allow_pruned_start || self.supports_zero_history_count_output(),
+        )?;
         let (phase, output_rows) = match &mut self.finalizer {
             OutputFinalizerRuntime::DirectCounts {
                 summaries,
@@ -208,7 +218,7 @@ impl MatchAccumulator {
             emitted_rows: 0,
             run_index: 0,
             word_offset: 0,
-            zero_history,
+            zero_history: no_history_row,
             phase,
         })
     }

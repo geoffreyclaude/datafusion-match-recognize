@@ -201,11 +201,12 @@ impl MatchAwareCandidates<'_, '_> {
             if lane.incumbent() != Some(candidate) {
                 return internal_err!("MATCH_RECOGNIZE selected Lane incumbent changed");
             }
-            let zero_history = self.replay_free_pruning_active()
-                && self.out.supports_zero_history_count_output();
+            let replay_free = self.replay_free_pruning_active();
+            let zero_history =
+                replay_free && self.out.supports_zero_history_count_output();
             if !self.matcher.program.config().compact_paths_disabled
                 && self.out.supports_compact_selected()
-                && (zero_history
+                && (replay_free
                     || lane
                         .incumbent_view()
                         .expect("checked incumbent")
@@ -219,6 +220,7 @@ impl MatchAwareCandidates<'_, '_> {
                 return self.prepare_compact_selected_output(
                     bm.match_start_row,
                     candidate.end_row,
+                    replay_free,
                     zero_history,
                 );
             }
@@ -339,6 +341,7 @@ impl MatchAwareCandidates<'_, '_> {
         &mut self,
         start: AbsoluteRow,
         end: AbsoluteRow,
+        allow_pruned_start: bool,
         zero_history: bool,
     ) -> Result<Option<NextMatchCursor>> {
         if self.scan_ctx.selected_output.is_some() {
@@ -421,11 +424,12 @@ impl MatchAwareCandidates<'_, '_> {
         let mut scope = self.take_output_scope();
         let match_id = self.scan_ctx.partition.next_match_number;
         let resources = self.scan_ctx.resources_mut();
-        let runs = resources
+        let mut runs = resources
             .lane_scan
             .as_ref()
             .expect("checked compact winner")
             .selected_runs()?;
+        runs.allow_pruned_start = allow_pruned_start;
         let progress = self.out.begin_compact_match(
             match_id,
             &runs,
