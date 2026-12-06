@@ -780,6 +780,7 @@ fn test_session<'a, 'ctx>(
         range: ScanRange {
             row_idx: 0,
             total_rows: 1,
+            candidate_end_row: 1,
             read_end_row: 1,
             global_row_offset: 0,
             absolute_partition_start: 0,

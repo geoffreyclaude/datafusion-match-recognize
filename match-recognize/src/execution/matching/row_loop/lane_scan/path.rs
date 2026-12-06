@@ -321,6 +321,10 @@ pub(crate) mod tests {
             optimistic_history: false,
             exact_capacity: true,
             greedy_prefix_mask: 0,
+            greedy_prefix_covers_continuations: false,
+            sim_dom: Box::new([]),
+            shadow_masks: Default::default(),
+            bounded_replay_lag: None,
             // Cursor tests do not allocate a scan slab.
             capacity: LaneCapacity {
                 live_lanes: 0,

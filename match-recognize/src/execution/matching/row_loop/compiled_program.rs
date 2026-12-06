@@ -420,6 +420,7 @@ impl SymbolExecutionPlan {
                 lane_facts,
                 navigation_layout,
                 boundary_anchors,
+                relationships,
             )? {
                 Ok(program) => Some(program),
                 Err(reason) => {
@@ -771,6 +772,8 @@ impl ExecutablePatternVariant {
         facts.can_retire_ordered_siblings = can_retire_ordered_siblings;
         facts.allow_direct_linear = !compact_paths_disabled;
         facts.greedy_prefix_mask = greedy_prefix_mask(normalized_pattern, &automaton);
+        facts.extent_only_output =
+            !compact_paths_disabled && prepared.is_extent_only_output();
         let (symbol_execution_plan, lane_outcome) =
             SymbolExecutionPlan::try_new_with_relationships(
                 &automaton,
@@ -1015,7 +1018,7 @@ fn strip_groups(mut pattern: &Pattern) -> &Pattern {
 /// Leading 1-row static symbol bitmask for greedy-prefix patterns (`P{m,} T`,
 /// `m >= 1`, greedy or redundant-possessive unbounded repetition of single
 /// symbols, with no anchors).
-fn greedy_prefix_mask(
+pub(crate) fn greedy_prefix_mask(
     normalized: &NormalizedPattern,
     automaton: &CompiledAutomaton,
 ) -> u64 {

@@ -41,8 +41,21 @@ fn ctx_for(
     sort: &[&str],
     cap: usize,
 ) -> Result<(SessionContext, Option<Arc<dyn MemoryPool>>)> {
+    ctx_opts(off, bs, sort, cap, None)
+}
+
+fn ctx_opts(
+    off: bool,
+    bs: &[RecordBatch],
+    sort: &[&str],
+    cap: usize,
+    yield_us: Option<usize>,
+) -> Result<(SessionContext, Option<Arc<dyn MemoryPool>>)> {
     let mut mr = MatchRecognizeConfig::default();
     mr.diagnostics.disable_replay_free_advance = off;
+    if let Some(us) = yield_us {
+        mr.limits.yield_slice_micros = us;
+    }
     let mut cfg = SessionConfig::new()
         .with_target_partitions(1)
         .with_batch_size(bs[0].num_rows());
@@ -89,7 +102,18 @@ async fn run_raw(
     cap: usize,
     off: bool,
 ) -> Result<(Vec<RecordBatch>, Replay)> {
-    let (ctx, pool) = ctx_for(off, bs, sort, cap)?;
+    run_raw_opts(bs, sort, sql, cap, off, None).await
+}
+
+async fn run_raw_opts(
+    bs: &[RecordBatch],
+    sort: &[&str],
+    sql: &str,
+    cap: usize,
+    off: bool,
+    yield_micros: Option<usize>,
+) -> Result<(Vec<RecordBatch>, Replay)> {
+    let (ctx, pool) = ctx_opts(off, bs, sort, cap, yield_micros)?;
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     let res = collect(plan.clone(), ctx.task_ctx()).await;
     let m = metrics(&plan);
@@ -100,6 +124,17 @@ async fn run_raw(
     Ok((res?, m))
 }
 
+fn rows_i64(res: &[RecordBatch]) -> Vec<Vec<i64>> {
+    let mut rows = Vec::new();
+    for b in res {
+        let cs: Vec<_> = (0..b.num_columns())
+            .map(|c| b.column(c).as_primitive::<Int64Type>())
+            .collect();
+        rows.extend((0..b.num_rows()).map(|i| cs.iter().map(|c| c.value(i)).collect()));
+    }
+    rows
+}
+
 async fn run(
     bs: &[RecordBatch],
     sort: &[&str],
@@ -108,14 +143,7 @@ async fn run(
     off: bool,
 ) -> Result<(Vec<Vec<i64>>, Replay)> {
     let (res, m) = run_raw(bs, sort, sql, cap, off).await?;
-    let mut rows = Vec::new();
-    for b in res {
-        let cs: Vec<_> = (0..b.num_columns())
-            .map(|c| b.column(c).as_primitive::<Int64Type>())
-            .collect();
-        rows.extend((0..b.num_rows()).map(|i| cs.iter().map(|c| c.value(i)).collect()));
-    }
-    Ok((rows, m))
+    Ok((rows_i64(&res), m))
 }
 
 fn fmt_batches(bs: &[RecordBatch]) -> String {
@@ -627,5 +655,147 @@ async fn negative_gates_keep_unsupported_queries_off_pruning() -> Result<()> {
         assert_eq!(fmt_batches(&g), fmt_batches(&e), "{label}");
         assert!(m.0 > 0, "{label} must stay gated off: {m:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn shadow_frontier_bounded_memory_and_replay_on_general_patterns() -> Result<()> {
+    const N: usize = 512 * 256;
+    const POOL: usize = 512 * 1024;
+    let ni = N as i64;
+    let q = |p, d| sql_mr("", "f, cnt", "FIRST(ts) AS f, COUNT(*) AS cnt", p, d);
+    async fn chk(
+        l: &str,
+        s: &str,
+        bs: &[RecordBatch],
+        e: &[i64],
+        mr: usize,
+    ) -> Result<()> {
+        let (rows, m) = run(bs, &["ts"], s, POOL, false).await?;
+        assert!(
+            rows == [e] && m.1 <= mr && (mr > 0 || m.0 == 0) && m.2 > 0,
+            "{l}: {rows:?} {m:?}"
+        );
+        assert_eq!(rows, run(bs, &["ts"], s, 0, true).await?.0, "{l}");
+        assert!(matches!(
+            run(bs, &["ts"], s, POOL, true).await,
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        Ok(())
+    }
+    let ov_q = q("A B+ C", "A AS v >= 1, B AS v >= 1 AND v <= 2, C AS v = 3");
+    let ov_bs = mk3((0..N).map(|i| (if i + 1 == N { 3 } else { 1 }, 0)), 256)?;
+    chk("ov_abc", &ov_q, &ov_bs, &[0, ni], 0).await?;
+    let (ctx, p) = ctx_for(false, &ov_bs, &["ts"], POOL)?;
+    let plan = ctx.sql(&ov_q).await?.create_physical_plan().await?;
+    let mut st = execute_stream(plan.clone(), ctx.task_ctx())?;
+    let _ = futures::future::poll_fn(|cx| std::task::Poll::Ready(st.poll_next_unpin(cx)))
+        .await;
+    drop((st, plan));
+    assert_eq!(p.unwrap().reserved(), 0);
+
+    let rbs = mk3(
+        (0..N).map(|i| (if i + 1 == N { 0 } else { 1 + (i % 2) as i64 }, 0)),
+        256,
+    )?;
+    let rep_q = q("(A+ B)+", "A AS v = 1, B AS v = 2");
+    chk("ab_rep", &rep_q, &rbs, &[0, ni - 2], 0).await?;
+
+    let lag_q = q("(A+ B) | (A C)", "A AS v = 1, B AS v = 2, C AS v = 3");
+    chk("lag1", &lag_q, &ov_bs, &[ni - 2, 2], 512).await?;
+    for ch in [1, 2, 3] {
+        let s = mk3([(1, 0), (1, 0), (3, 0)], ch)?;
+        assert_eq!(run(&s, &["ts"], &lag_q, 0, false).await?.0, [[1, 2]]);
+    }
+
+    let ni_q = q(
+        "A+ B+ C",
+        "A AS v = 1 OR v = 4, B AS v = 2 OR v = 4, C AS v = 3",
+    );
+    let tbs = mk3(
+        (0..N).map(|i| (2 - i64::from(i < N / 2) + i64::from(i + 1 == N), 0)),
+        256,
+    )?;
+    chk("no_imp", &ni_q, &tbs, &[0, ni], 0).await
+}
+
+#[tokio::test]
+async fn shadow_frontier_adversarial_soundness_witnesses() -> Result<()> {
+    let bits = |ns: &[&str]| {
+        ns.iter()
+            .enumerate()
+            .map(|(i, n)| format!("{n} AS (v / {}) % 2 = 1", 1i64 << i))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    async fn chk(
+        l: &str,
+        p: &str,
+        d: &str,
+        vs: &[i64],
+        exp: &[(i64, i64)],
+    ) -> Result<()> {
+        let sql = sql_mr("", "f, cnt", "FIRST(ts) AS f, COUNT(*) AS cnt", p, d);
+        let exp: Vec<Vec<i64>> = exp.iter().map(|&(f, c)| vec![f, c]).collect();
+        for ch in [1, 2, 3, 5] {
+            let bs = mk3(vs.iter().map(|&v| (v, 0)), ch)?;
+            let a =
+                rows_i64(&run_raw_opts(&bs, &["ts"], &sql, 0, false, Some(1)).await?.0);
+            let b =
+                rows_i64(&run_raw_opts(&bs, &["ts"], &sql, 0, true, Some(1)).await?.0);
+            assert!(a == b && a == exp, "{l} ch={ch}: got={a:?} ref={b:?}");
+        }
+        Ok(())
+    }
+    let (a, b, c, d, e, f, abc) = (1, 2, 4, 8, 16, 32, 7);
+    let (d3, d6, dx) = (
+        bits(&["A", "B", "C"]),
+        bits(&["A", "B", "C", "D", "E", "F"]),
+        bits(&["X", "U", "C", "T"]),
+    );
+    let s1x = [a, a | b, a, a | c, a, a, a, a, a, a, 0];
+    let s1t = [a, a | b, a, a | c, a, a, a, a, a, a, abc];
+    let s2x = [a, a, a | b, a, a, a, a, a, a, 0];
+    let s2t = [a, a, a | b, a, a, a, a, a, a, abc];
+    let (w1, w2, w3, w4) = (
+        [a, b | d, b | e, f],
+        [1, 2, 2, 2, 4],
+        [a, a | b, a | b, 0],
+        [1, 2, 2, 2, 0],
+    );
+    let dj = "A AS v=1, B AS v=2, C AS v=3";
+    let (e3, e4) = (&[(0, 1), (1, 1), (2, 1)][..], &[(1, 1), (2, 1), (3, 1)][..]);
+    let p2 = "X U C | X U U C | X U+ T | U C";
+    chk("cut_e", "A B+ C | D E F", &d6, &w1, &[(1, 3)]).await?;
+    chk("no_coal", p2, &dx, &w2, &[(3, 2)]).await?;
+    chk("cutoff", "(A B+ C) | A | (A B+)", &d3, &w3, e3).await?;
+    chk("sticky", "A B* C | B", dj, &w4, e4).await?;
+    chk("ap_x", "(A+ B) | (A+ C)", &d3, &s1x, &[(0, 2), (2, 2)]).await?;
+    chk("ap_t", "(A+ B) | (A+ C)", &d3, &s1t, &[(0, 11)]).await?;
+    chk("ab_x", "(A B) | (A+ C)", &d3, &s2x, &[(1, 2)]).await?;
+    chk("ab_t", "(A B) | (A+ C)", &d3, &s2t, &[(0, 10)]).await?;
+    // Bounded-jump sub-window (`candidate_end < read_end_row`): match starts at row 10.
+    let mut jv = vec![a; 512];
+    (jv[10], jv[11], jv[12]) = (a | b, b | c, e);
+    let jbs = mk3(jv.into_iter().map(|v| (v, 0)), 256)?;
+    let d5 = bits(&["A", "B", "C", "D", "E"]);
+    let jq = sql_mr(
+        "",
+        "f, cnt",
+        "FIRST(ts) AS f, COUNT(*) AS cnt",
+        "(A B C+ D) | (A B E)",
+        &d5,
+    );
+    assert_eq!(run(&jbs, &["ts"], &jq, 0, false).await?.0, [[10, 3]]);
+    assert_eq!(run(&jbs, &["ts"], &jq, 0, true).await?.0, [[10, 3]]);
+    // Unqualified FIRST/LAST(CLASSIFIER()) on `(A+ B)+` keeps symbol runs.
+    let cbs = mk3([1, 2, 1, 1, 2, 0, 1, 2].into_iter().map(|v| (v, 0)), 4)?;
+    let cm = "FIRST(CLASSIFIER()) AS fc, LAST(CLASSIFIER()) AS lc, COUNT(*) AS cnt";
+    let cq = sql_mr("", "fc, lc, cnt", cm, "(A+ B)+", "A AS v=1, B AS v=2");
+    let g = fmt_batches(&run_raw(&cbs, &["ts"], &cq, 0, false).await?.0);
+    assert_eq!(
+        g,
+        fmt_batches(&run_raw(&cbs, &["ts"], &cq, 0, true).await?.0)
+    );
     Ok(())
 }

@@ -233,7 +233,7 @@ fn admit_boundary_anchored(
 /// a single-row loop body before an optional suffix like `B++ C?`), suppressing
 /// that exit adds no matching behavior, so the ordinary ordered edges preserve
 /// the possessive decision.
-fn possessive_controls_are_redundant(
+pub(super) fn possessive_controls_are_redundant(
     compiled: &CompiledAutomaton,
     relationships: &SymbolRelationships,
 ) -> bool {

@@ -526,6 +526,27 @@ impl PreparedMatcherProgram {
     pub(crate) const fn has_path_dependent_aggregates(&self) -> bool {
         self.has_symbol_qualified_aggregates || self.has_classifier_aggregates
     }
+
+    /// True when output and skip rules only need match extent (no per-row symbol history).
+    pub(crate) fn is_extent_only_output(&self) -> bool {
+        use crate::execution::matching::{
+            ExecutableOutputFinalizer::DirectCounts, ResolvedAfterMatchSkip as Skip,
+        };
+        use crate::planning::logical::MetadataEndpoint::Classifier;
+        let s = self.output.stream();
+        matches!(self.after_match_skip, Skip::PastLastRow | Skip::ToNextRow)
+            && matches!(self.output.rows_per_match(), RowsPerMatch::OneRow)
+            && !s.emits_navigation_buffer_rows()
+            && s.navigation_offsets().is_zero()
+            && !(s.has_classifier() || s.has_sequence_number() || s.has_excluded())
+            && s.classifier_bitset_symbol_ids().is_empty()
+            && matches!(
+                self.output.finalizer(),
+                DirectCounts { summaries } if summaries.iter().all(|x| {
+                    x.symbol_id().is_none() && !matches!(x.metadata(), Some(Classifier { .. }))
+                })
+            )
+    }
 }
 
 /// Execution facts consumed by buffering, ordering, and Halo policy.

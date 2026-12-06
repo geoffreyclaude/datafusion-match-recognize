@@ -18,7 +18,6 @@ use std::mem::size_of_val;
 use std::sync::Arc;
 
 use crate::core::vm::{MAX_INLINE_REGISTERS, MAX_REGISTERS, NavigationLayout, VmTier};
-use crate::execution::matching::ExecutableSymbolProgram;
 use crate::execution::matching::program::validated_vm::ExecutableEvaluatorKernel;
 use crate::execution::matching::program::validated_vm::RuntimeVmLayout;
 #[cfg(test)]
@@ -26,6 +25,9 @@ use crate::execution::matching::row_loop::compiled_program::executable_programs_
 use crate::execution::matching::row_loop::lane_scan::LaneBoundaryAnchors;
 use crate::execution::matching::row_loop::ordered_transitions::OrderedTransitionTable;
 use crate::execution::matching::row_loop::types::PackedNavigationLayout;
+use crate::execution::matching::{
+    ExecutableSymbolEvaluator::Static, ExecutableSymbolProgram,
+};
 use crate::nfa::CompiledAutomaton;
 use crate::planning::{ManagedAggregateBackendSet, SymbolRelationships};
 use datafusion::common::Result;
@@ -38,6 +40,7 @@ use super::ir::{
 use super::path::LanePathRun;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::matching::graph::fallible_vec::reserved;
+use crate::execution::matching::graph::replay_lag::analyze_replay_lag;
 
 #[derive(Clone, Copy)]
 pub(crate) struct LaneSessionFacts {
@@ -48,6 +51,7 @@ pub(crate) struct LaneSessionFacts {
     pub(in crate::execution::matching::row_loop) can_retire_ordered_siblings: bool,
     pub(in crate::execution::matching::row_loop) allow_direct_linear: bool,
     pub(in crate::execution::matching::row_loop) greedy_prefix_mask: u64,
+    pub(in crate::execution::matching::row_loop) extent_only_output: bool,
     has_lookahead_defines: bool,
 }
 
@@ -69,6 +73,7 @@ impl LaneSessionFacts {
             can_retire_ordered_siblings: false,
             allow_direct_linear: true,
             greedy_prefix_mask: 0,
+            extent_only_output: false,
             has_lookahead_defines,
         }
     }
@@ -82,6 +87,7 @@ impl LaneSessionFacts {
             can_retire_ordered_siblings: false,
             allow_direct_linear: true,
             greedy_prefix_mask: 0,
+            extent_only_output: false,
             state_complete: true,
             has_lookahead_defines: false,
         }
@@ -152,12 +158,7 @@ pub(crate) fn control_rejection_with_navigation(
     let all_static = programs
         .iter()
         .filter_map(ExecutableSymbolProgram::user)
-        .all(|p| {
-            matches!(
-                p.evaluator(),
-                crate::execution::matching::ExecutableSymbolEvaluator::Static
-            )
-        });
+        .all(|p| matches!(p.evaluator(), Static));
     let boundary_anchors =
         match crate::execution::matching::graph::reachability::admission_with_anchors(
             compiled,
@@ -229,6 +230,7 @@ pub(crate) fn try_compile(
         facts,
         None,
         boundary_anchors,
+        &SymbolRelationships::default(),
     )
 }
 
@@ -241,6 +243,7 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
     facts: LaneSessionFacts,
     navigation_layout: Option<&NavigationLayout>,
     boundary_anchors: LaneBoundaryAnchors,
+    relationships: &SymbolRelationships,
 ) -> Result<LaneCompileOutcome> {
     let packed_navigation_layout = navigation_layout
         .filter(|layout| layout.has_navigation())
@@ -253,52 +256,63 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
     let source_payload_floor_bytes =
         bounded!(source_payload_floor_bytes(compiled, programs));
     let source_relative_limit_bytes = bounded!(source_payload_floor_bytes.checked_mul(2));
+    let all_static = programs
+        .iter()
+        .filter_map(ExecutableSymbolProgram::user)
+        .all(|p| matches!(p.evaluator(), Static));
     let (graph, optimistic_history) = match analyze_graph(compiled, &transitions)? {
         Ok(graph) => (graph, false),
-        Err(LaneRejection::Graph)
-            if facts.can_retire_ordered_siblings
-                || programs
-                    .iter()
-                    .filter_map(ExecutableSymbolProgram::user)
-                    .all(|p| {
-                        matches!(
-                            p.evaluator(),
-                            crate::execution::matching::ExecutableSymbolEvaluator::Static
-                        )
-                    }) =>
-        {
-            // Static predicates are safe to replay. Stateful predicates need
-            // the terminal-choice proof before speculative history is allowed.
-            // Spend the existing one-lane budget and restart General at the
-            // same unpublished candidate if history or the frontier overflows.
-            let (slots, _, _, _, fixed) = bounded!(resource_layout_with_navigation(
-                1,
-                0,
-                facts.register_words,
-                navigation_words,
-            ));
-            let remaining = bounded!(source_relative_limit_bytes.checked_sub(fixed));
-            let runs = (remaining
-                / bounded!(slots.checked_mul(size_of::<LanePathRun>())))
-            .min(compiled.max_match_rows().unwrap_or(usize::MAX))
-            .min(u32::MAX as usize);
-            if runs == 0 {
-                return Ok(Err(LaneRejection::Capacity));
-            }
-            let positions = crate::execution::matching::graph::fallible_vec::filled(
-                compiled.nfa().state_count(),
-                u64::MAX,
-                "ordered Lane cycle positions",
-            )?;
+        Err(LaneRejection::Graph) if facts.can_retire_ordered_siblings || all_static => {
+            let n = compiled.nfa().state_count();
+            let extent_only = facts.extent_only_output
+                && all_static
+                && facts.register_words == 0
+                && navigation_words == 0;
+            let (static_live_lanes, can_fork, path_runs_per_lane) = if extent_only {
+                let nfa = compiled.nfa();
+                let live = (0..n)
+                    .filter(|&i| {
+                        !transitions
+                            .sealed_range(nfa.state_id(i).unwrap())
+                            .is_empty()
+                    })
+                    .count()
+                    .max(1);
+                (live, live > 1, 0)
+            } else {
+                // Static predicates are safe to replay. Stateful predicates need
+                // the terminal-choice proof before speculative history is allowed.
+                let (slots, _, _, _, fixed) = bounded!(resource_layout_with_navigation(
+                    1,
+                    0,
+                    facts.register_words,
+                    navigation_words,
+                ));
+                let remaining = bounded!(source_relative_limit_bytes.checked_sub(fixed));
+                let runs = (remaining
+                    / bounded!(slots.checked_mul(size_of::<LanePathRun>())))
+                .min(compiled.max_match_rows().unwrap_or(usize::MAX))
+                .min(u32::MAX as usize);
+                if runs == 0 {
+                    return Ok(Err(LaneRejection::Capacity));
+                }
+                (1, false, runs)
+            };
+            let cycle_positions =
+                crate::execution::matching::graph::fallible_vec::filled(
+                    n,
+                    u64::MAX,
+                    "ordered Lane cycle positions",
+                )?;
             (
                 GraphLayout {
-                    cycle_positions: positions,
+                    cycle_positions,
                     cycle_words: Vec::new(),
-                    static_live_lanes: 1,
-                    can_fork: false,
-                    path_runs_per_lane: runs,
+                    static_live_lanes,
+                    can_fork,
+                    path_runs_per_lane,
                 },
-                true,
+                !extent_only,
             )
         }
         Err(reason) => return Ok(Err(reason)),
@@ -363,6 +377,23 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
             || (facts.register_words == 0
                 && navigation_words == 0
                 && live_lanes >= graph.static_live_lanes));
+    let mut replay_lag = analyze_replay_lag(
+        compiled,
+        relationships,
+        facts.greedy_prefix_mask,
+        exact_capacity,
+        all_static,
+        None,
+    )?;
+    let mut with_sim = encoded_program_bytes;
+    if add_layout::<u64>(&mut with_sim, replay_lag.sim_dom.len()).is_some()
+        && with_sim <= source_relative_limit_bytes
+        && with_sim.checked_add(scan_resource_bytes).is_some()
+    {
+        encoded_program_bytes = with_sim;
+    } else {
+        (replay_lag.sim_dom, replay_lag.bounded_replay_lag) = (Box::new([]), None);
+    }
     let capacity = LaneCapacity {
         live_lanes,
         path_runs_per_lane: graph.path_runs_per_lane,
@@ -382,10 +413,8 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
         let evaluator = program.evaluator();
         // LAST overwrites both the value and validity, including a trailing NULL.
         // FIRST/PREV and accumulation observe intermediate rows and cannot coalesce.
-        if matches!(
-            program.evaluator(),
-            crate::execution::matching::ExecutableSymbolEvaluator::Static
-        ) && program.static_predicate_and_columns().is_empty()
+        if matches!(program.evaluator(), Static)
+            && program.static_predicate_and_columns().is_empty()
             && program.static_predicate_or_columns().is_empty()
             && program.accumulation_program().ops().is_empty()
             && !program.navigation_program().ops().is_empty()
@@ -434,6 +463,10 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
         optimistic_history,
         exact_capacity,
         greedy_prefix_mask: facts.greedy_prefix_mask,
+        greedy_prefix_covers_continuations: replay_lag.greedy_prefix_covers_continuations,
+        sim_dom: replay_lag.sim_dom,
+        shadow_masks: replay_lag.masks,
+        bounded_replay_lag: replay_lag.bounded_replay_lag,
 
         initial_registers: facts.initial_registers,
         register_words: facts.register_words,

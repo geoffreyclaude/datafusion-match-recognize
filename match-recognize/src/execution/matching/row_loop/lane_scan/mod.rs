@@ -40,6 +40,7 @@ mod ir;
 pub(crate) mod path;
 mod selected;
 mod selection;
+mod shadow_frontier;
 pub(crate) use selected::{
     ClassifierDemand, CompactSelection, LaneSelectedRuns, SymbolCaptures,
 };

@@ -20,6 +20,7 @@ pub(crate) mod non_overlap;
 pub(crate) mod ordered_transitions;
 pub(crate) mod policies;
 pub(crate) mod reachability;
+pub(crate) mod replay_lag;
 
 pub(crate) mod path_nodes;
 
