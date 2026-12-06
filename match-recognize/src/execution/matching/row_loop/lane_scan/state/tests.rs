@@ -49,6 +49,10 @@ fn test_program(
         optimistic_history,
         exact_capacity: false,
         greedy_prefix_mask: 0,
+        greedy_prefix_covers_continuations: false,
+        sim_dom: Box::new([]),
+        shadow_masks: Default::default(),
+        bounded_replay_lag: None,
         capacity: LaneCapacity {
             live_lanes: 4,
             path_runs_per_lane: runs,

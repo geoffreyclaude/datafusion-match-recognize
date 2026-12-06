@@ -105,24 +105,31 @@ pub(crate) fn start_local_candidate_scan<'a, 'ctx>(
         .ctx
         .resources_mut()
         .prepare_lane_scan(program, match_start)?;
-    if !matcher.program.config().replay_free_advance_disabled {
-        let mode = if matcher.program.is_mandatory_start_anchor_prunable()
+    if !matcher.program.config().replay_free_advance_disabled
+        && let Some(lane) = session.ctx.resources_mut().lane_scan.as_mut()
+    {
+        let shadow_ok = matcher.program.config().replay_free_pruning
+            && matcher.program.is_purely_static_skippable()
+            && program.exact_capacity
+            && !program.requires_partition_end()
+            && session.program.automaton().min_match_rows() > 0
+            && !program.sim_dom.is_empty();
+        if matcher.program.is_mandatory_start_anchor_prunable()
             && program.requires_partition_start()
             && !program.requires_partition_end()
         {
-            LaneReplayFloorMode::MandatoryStartAnchor
+            lane.set_replay_floor_mode(LaneReplayFloorMode::MandatoryStartAnchor);
         } else if matcher.program.is_purely_static_skippable()
             && program.greedy_prefix_mask != 0
+            && (program.greedy_prefix_covers_continuations || !shadow_ok)
         {
-            LaneReplayFloorMode::GreedyPrefix {
+            lane.set_replay_floor_mode(LaneReplayFloorMode::GreedyPrefix {
                 prefix_mask: program.greedy_prefix_mask,
                 prefix_intact: true,
-            }
-        } else {
-            LaneReplayFloorMode::Disabled
-        };
-        if let Some(lane) = session.ctx.resources_mut().lane_scan.as_mut() {
-            lane.set_replay_floor_mode(mode);
+            });
+        } else if shadow_ok {
+            let start = coordinates.provider_origin + session.range.row_idx;
+            lane.enable_shadow_replay_floor(start)?;
         }
     }
     session
@@ -243,21 +250,29 @@ impl LaneRunner<'_, '_, '_> {
             }
             let masks = self.evaluate_symbols()?;
             self.run_row(masks, candidate_bound)?;
-            if current_row < self.coordinates.partition_len {
-                let absolute_row = absolute_row_from_usize(
-                    self.coordinates
-                        .provider_origin
-                        .checked_add(current_row)
-                        .ok_or_else(|| exhausted("transition row"))?,
-                    "lane replay floor row",
+            let at_eof = self.session.range.has_virtual_row
+                && current_row == self.coordinates.partition_len;
+            if current_row < self.coordinates.partition_len || at_eof {
+                let row = self
+                    .coordinates
+                    .provider_origin
+                    .checked_add(current_row)
+                    .ok_or_else(|| exhausted("transition row"))?;
+                let at_end = self.session.range.has_virtual_row
+                    && current_row + 1 == self.coordinates.partition_len;
+                let res = self.session.ctx.resources_mut();
+                let lane = res.lane_scan.as_mut().expect("lane state exists");
+                let work = lane.record_consumed_row_for_replay_floor(
+                    self.session.program.automaton(),
+                    row,
+                    (!at_eof).then_some(masks.eligible),
+                    (self.session.range.candidate_end_row, at_end),
                 )?;
-                self.session
-                    .ctx
-                    .resources_mut()
-                    .lane_scan
-                    .as_mut()
-                    .expect("lane state exists")
-                    .record_consumed_row_for_replay_floor(absolute_row, masks.eligible)?;
+                if work != 0 {
+                    res.scan_state
+                        .governor
+                        .record_completed(work, || self.matcher.is_aborted())?;
+                }
             }
             if self
                 .session

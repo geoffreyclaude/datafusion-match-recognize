@@ -858,6 +858,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             range: ScanRange {
                 row_idx: provider_row,
                 total_rows: self.setup.total_rows,
+                candidate_end_row: self.end_row,
                 read_end_row: self.read_end_row,
                 global_row_offset: self.scan_ctx.partition.global_row_offset,
                 absolute_partition_start: self

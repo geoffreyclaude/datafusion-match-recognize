@@ -43,6 +43,9 @@ pub(crate) struct ScanSource<'a> {
 pub(crate) struct ScanRange {
     pub(crate) row_idx: usize,
     pub(crate) total_rows: usize,
+    /// Absolute exclusive end of rows eligible to start new matches (may be
+    /// smaller than `read_end_row` for Halo chunks with a right-tail).
+    pub(crate) candidate_end_row: usize,
     /// Absolute exclusive end of rows the scan may read while extending an
     /// in-range match start.
     pub(crate) read_end_row: usize,

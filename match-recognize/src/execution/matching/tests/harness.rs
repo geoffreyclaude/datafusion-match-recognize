@@ -417,6 +417,7 @@ pub(crate) fn scan_test_lane(
             range: ScanRange {
                 row_idx: 0,
                 total_rows: rows,
+                candidate_end_row: origin + rows,
                 read_end_row: origin + rows,
                 global_row_offset: origin,
                 absolute_partition_start: origin,

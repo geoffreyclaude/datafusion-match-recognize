@@ -201,7 +201,9 @@ fn replay_free_pruning_eligible(
                 lane.exact_capacity
                     && (program.is_mandatory_start_anchor_prunable()
                         || (program.is_purely_static_skippable()
-                            && lane.greedy_prefix_mask != 0))
+                            && !lane.requires_partition_end()
+                            && (lane.greedy_prefix_mask != 0
+                                || !lane.sim_dom.is_empty())))
             })
         && matches!(program.rows_per_match(), RowsPerMatch::OneRow)
         && !stream.emits_navigation_buffer_rows()
