@@ -172,10 +172,19 @@ fn replay_free_pruning_eligible(
     replay_free_disabled: bool,
     raw_float_groups: bool,
 ) -> bool {
+    use crate::execution::common::compaction::supports_streaming_compaction;
+    use crate::execution::matching::SelectedValue;
+
     let program = bound.program.as_ref();
     let output = program.output_plan();
     let stream = output.stream();
     let input_schema = bound.layout.input.schema();
+    let supports_col = |i: usize| {
+        input_schema
+            .fields()
+            .get(i)
+            .is_some_and(|f| supports_streaming_compaction(f.data_type()))
+    };
     !replay_free_disabled
         && !compact_paths_disabled
         && !raw_float_groups
@@ -195,25 +204,33 @@ fn replay_free_pruning_eligible(
                             && lane.greedy_prefix_mask != 0))
             })
         && matches!(program.rows_per_match(), RowsPerMatch::OneRow)
-        && program.output_spec().passthrough_input_indices().is_empty()
         && !stream.emits_navigation_buffer_rows()
         && stream.navigation_offsets().is_zero()
         && !stream.has_classifier()
         && !stream.has_sequence_number()
         && !stream.has_excluded()
         && stream.classifier_bitset_symbol_ids().is_empty()
+        && program
+            .output_spec()
+            .passthrough_input_indices()
+            .iter()
+            .all(|&i| supports_col(i))
         && matches!(
             output.finalizer(),
             ExecutableOutputFinalizer::DirectCounts { summaries }
-                if summaries.iter().all(|s| matches!(
-                    s.value(),
-                    crate::execution::matching::SelectedValue::Count
-                ))
+                if summaries.iter().all(|s| match s.value() {
+                    SelectedValue::Count | SelectedValue::Metadata(_) => true,
+                    SelectedValue::Edge(e) => {
+                        e.logical_offset == 0 && e.physical_shift == 0 && supports_col(e.input_column)
+                    }
+                    SelectedValue::Reduction(r) => {
+                        r.managed_aggregate.is_none() && r.input_column < input_schema.fields().len()
+                    }
+                })
         )
         && bound.layout.partition_by.iter().all(|e| {
-            e.data_type(input_schema.as_ref()).is_ok_and(|dt| {
-                crate::execution::common::compaction::supports_streaming_compaction(&dt)
-            })
+            e.data_type(input_schema.as_ref())
+                .is_ok_and(|dt| supports_streaming_compaction(&dt))
         })
 }
 

@@ -485,6 +485,23 @@ impl AwareEngine {
             .await?;
         drop(retired);
         self.input.slice.yield_if_expired().await;
+        if self.scan.replay_free_pruning {
+            let scan_floor = self
+                .scan
+                .min_scan_retained_input_row(prev)?
+                .map_or(end, |r| r.min(end));
+            let scan_floor = self
+                .offset_retention_floor(scan_floor, end, head_end.ends_partition())?
+                .min(self.input.selected_end);
+            self.scan.prepare_history_eviction(
+                &mut self.input.ordered.history,
+                scan_floor,
+                end,
+                &self.matcher,
+                &self.metrics,
+                &mut self.output,
+            )?;
+        }
         let floor = self
             .scan
             .min_retained_input_row(prev)?

@@ -20,6 +20,7 @@ use super::*;
 use crate::execution::common::memory::reserved_vec;
 #[cfg(test)]
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
+use crate::execution::storage::history_buffer::HistoryBatchRef;
 use datafusion::arrow::array::{AsArray, PrimitiveArray, make_array};
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use datafusion::arrow::datatypes::{
@@ -490,7 +491,7 @@ fn gather_primitive_edge_from_batch<T: ArrowPrimitiveType>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SourceBatch {
     Current(usize),
-    History(usize),
+    History(HistoryBatchRef),
     Virtual,
     VirtualDefault,
 }
@@ -534,7 +535,7 @@ impl<'a> FlushSource<'a> {
                 "Required history starts at {origin}, after appended history end {end}"
             );
         }
-        if origin < history.head_index() {
+        if origin < history.head_index() && !history.contains_row(origin) {
             return internal_err!(
                 "Required history row {origin} was already pruned; retained history starts at {}",
                 history.head_index()
@@ -578,7 +579,7 @@ impl<'a> FlushSource<'a> {
         if let Some(history) = self.history
             && absolute < history.end_index()
         {
-            let (batch, row) = history.locate(absolute)?;
+            let (batch, row) = history.locate_any(absolute)?;
             completed(1)?;
             return Ok((SourceBatch::History(batch), row));
         }
@@ -591,13 +592,25 @@ impl<'a> FlushSource<'a> {
         Ok((SourceBatch::Current(batch), row))
     }
 
-    fn batch(&self, batch: SourceBatch) -> Option<&'a RecordBatch> {
+    fn column(&self, batch: SourceBatch, input_index: usize) -> Result<&'a ArrayRef> {
         match batch {
-            SourceBatch::Current(index) => Some(self.current.batch(index)),
-            SourceBatch::History(index) => {
-                Some(self.history.expect("checked history source").batch(index))
+            SourceBatch::Current(index) => self
+                .current
+                .batch(index)
+                .columns()
+                .get(input_index)
+                .ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "MATCH_RECOGNIZE gather is missing input column {input_index}"
+                    ))
+                }),
+            SourceBatch::History(batch_ref) => self
+                .history
+                .expect("checked history source")
+                .column_any(batch_ref, input_index),
+            SourceBatch::Virtual | SourceBatch::VirtualDefault => {
+                internal_err!("MATCH_RECOGNIZE virtual batch has no physical column")
             }
-            SourceBatch::Virtual | SourceBatch::VirtualDefault => None,
         }
     }
 }
@@ -713,12 +726,7 @@ impl FlushSource<'_> {
         for &batch in sources {
             let array = match batch {
                 SourceBatch::Current(_) | SourceBatch::History(_) => {
-                    let batch = self.batch(batch).expect("physical source batch");
-                    batch.columns().get(input_index).ok_or_else(|| {
-                        DataFusionError::Internal(format!(
-                            "MATCH_RECOGNIZE gather is missing input column {input_index}"
-                        ))
-                    })?
+                    self.column(batch, input_index)?
                 }
                 SourceBatch::Virtual => {
                     nulls.as_ref().expect("virtual gather has a typed NULL")
@@ -852,6 +860,9 @@ fn contiguous_source(
 ) -> Result<Option<(SourceBatch, usize)>> {
     if let Some(start) = plan.contiguous_input_start() {
         let first = source.locate(start, completed)?;
+        if matches!(first.0, SourceBatch::History(HistoryBatchRef::Pinned)) {
+            return Ok(None);
+        }
         let last = source.locate(start + plan.len() - 1, completed)?;
         return Ok((first.0 == last.0).then_some(first));
     }
@@ -888,10 +899,7 @@ fn gather_input(
         }
         for &input_index in columns {
             if let Some((batch, offset)) = *source_slice {
-                let array = source.batch(batch).expect("physical input slice")
-                    .columns().get(input_index).ok_or_else(|| DataFusionError::Internal(
-                        format!("MATCH_RECOGNIZE direct passthrough is missing input column {input_index}"),
-                    ))?;
+                let array = source.column(batch, input_index)?;
                 let array = if offset == 0 && plan.len() == array.len() {
                     compact_byte_view_array(Arc::clone(array))
                 } else {

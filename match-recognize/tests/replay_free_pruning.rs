@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::arrow::{array::*, datatypes::*};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result};
@@ -81,13 +82,13 @@ fn metrics(plan: &Arc<dyn ExecutionPlan>) -> Replay {
     r
 }
 
-async fn run(
+async fn run_raw(
     bs: &[RecordBatch],
     sort: &[&str],
     sql: &str,
     cap: usize,
     off: bool,
-) -> Result<(Vec<Vec<i64>>, Replay)> {
+) -> Result<(Vec<RecordBatch>, Replay)> {
     let (ctx, pool) = ctx_for(off, bs, sort, cap)?;
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     let res = collect(plan.clone(), ctx.task_ctx()).await;
@@ -96,14 +97,39 @@ async fn run(
     if let Some(p) = &pool {
         assert_eq!(p.reserved(), 0, "pool leaked bytes");
     }
+    Ok((res?, m))
+}
+
+async fn run(
+    bs: &[RecordBatch],
+    sort: &[&str],
+    sql: &str,
+    cap: usize,
+    off: bool,
+) -> Result<(Vec<Vec<i64>>, Replay)> {
+    let (res, m) = run_raw(bs, sort, sql, cap, off).await?;
     let mut rows = Vec::new();
-    for b in res? {
+    for b in res {
         let cs: Vec<_> = (0..b.num_columns())
             .map(|c| b.column(c).as_primitive::<Int64Type>())
             .collect();
         rows.extend((0..b.num_rows()).map(|i| cs.iter().map(|c| c.value(i)).collect()));
     }
     Ok((rows, m))
+}
+
+fn fmt_batches(bs: &[RecordBatch]) -> String {
+    pretty_format_batches(bs).unwrap().to_string()
+}
+
+fn struct_sv(vals: &[&str], pad: Option<&str>) -> Result<ArrayRef> {
+    let mut sv = StringViewBuilder::new();
+    for &s in vals.iter().chain(pad.iter()) {
+        sv.append_value(s);
+    }
+    let a: ArrayRef = Arc::new(sv.finish().slice(0, vals.len()));
+    let sf = Fields::from(vec![Field::new("s", DataType::Utf8View, false)]);
+    Ok(Arc::new(StructArray::try_new(sf, vec![a], None)?))
 }
 
 fn mk3(rs: impl IntoIterator<Item = (i64, i64)>, ch: usize) -> Result<Vec<RecordBatch>> {
@@ -191,13 +217,7 @@ async fn partition_key_compaction_and_unsupported_layout_gate() -> Result<()> {
     let m2 = "MATCH_NUMBER() AS mn, COUNT(*) AS cnt";
     let d_ab = "A AS v = 1, B AS v = 2";
     let mk = |rows: &[(&str, i64, i64)], pad: Option<&str>| -> Result<RecordBatch> {
-        let mut sv = StringViewBuilder::new();
-        for s in rows.iter().map(|r| r.0).chain(pad) {
-            sv.append_value(s);
-        }
-        let sv_a: ArrayRef = Arc::new(sv.finish().slice(0, rows.len()));
-        let sf = Fields::from(vec![Field::new("s", DataType::Utf8View, false)]);
-        let ks: ArrayRef = Arc::new(StructArray::try_new(sf, vec![sv_a], None)?);
+        let ks = struct_sv(&rows.iter().map(|r| r.0).collect::<Vec<_>>(), pad)?;
         let ts = i64s(rows.iter().map(|r| r.1));
         let vs = i64s(rows.iter().map(|r| r.2));
         let c = [("ks", ks), ("ts", ts), ("v", vs)];
@@ -314,6 +334,298 @@ async fn negative_controls_and_cached_plan_freeze() -> Result<()> {
             (m.0 > 0) == plan_off && (plan_off || (m.1 == 0 && m.2 > 0)),
             "{m:?}"
         );
+    }
+    Ok(())
+}
+
+async fn check_bounded_parity(
+    bs: &[RecordBatch],
+    sort: &[&str],
+    sql: &str,
+    cap: usize,
+    expect_oom: bool,
+) -> Result<Vec<RecordBatch>> {
+    let (got, m) = run_raw(bs, sort, sql, cap, false).await?;
+    let (exp, _) = run_raw(bs, sort, sql, 0, true).await?;
+    assert_eq!(fmt_batches(&got), fmt_batches(&exp));
+    assert!(m.0 == 0 && m.1 == 0 && m.2 > 0, "{m:?}");
+    if expect_oom {
+        let oom = run_raw(bs, sort, sql, cap, true).await;
+        assert!(matches!(oom, Err(DataFusionError::ResourcesExhausted(_))));
+    }
+    Ok(got)
+}
+
+#[tokio::test]
+async fn pinned_rows_passthrough_edges_defaults_and_incumbent_gc() -> Result<()> {
+    // 64 batches x 256 KiB Struct<Utf8View> buffers (>16 MiB) fit in 2 MiB; disabled OOMs.
+    let (pad, key) = ("Z".repeat(256 * 1024), "projected-nested-key-28-byt!");
+    let mk = |f: &dyn Fn(usize) -> (&'static str, i64, Option<i64>)| -> Result<Vec<RecordBatch>> {
+        let kt = struct_sv(&[key], None)?.data_type().clone();
+        let sc = Arc::new(Schema::new(vec![
+            Field::new("ks", kt.clone(), false),
+            Field::new("ps", kt, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("tag", DataType::Int64, false),
+            Field::new("val", DataType::Int64, true),
+        ]));
+        (0..64usize)
+            .map(|b| {
+                let r: Vec<_> = (b * 32..(b + 1) * 32).map(|i| (i, f(i))).collect();
+                let ps_v: Vec<_> = r.iter().map(|x| x.1.0).collect();
+                let val: ArrayRef =
+                    Arc::new(Int64Array::from_iter(r.iter().map(|x| x.1.2)));
+                let cols = vec![
+                    struct_sv(&[key; 32], Some(&pad))?,
+                    struct_sv(&ps_v, Some(&pad))?,
+                    i64s(r.iter().map(|x| x.0 as i64)),
+                    i64s(r.iter().map(|x| x.1.1)),
+                    val,
+                ];
+                Ok(RecordBatch::try_new(sc.clone(), cols)?)
+            })
+            .collect()
+    };
+    // 3 matches across evicted batches: B absent (-7), B=NULL (NULL), B=-7 (-7).
+    let bs = mk(&|i| match i {
+        0 => ("m1-start-payload-inline-24!!", 1, Some(10)),
+        638 => ("m1-a-last", 1, None),
+        639 => ("m1-end-payload-long-24-byte!", 3, Some(30)),
+        640 => ("m2-start-payload-inline-24!!", 1, Some(20)),
+        1278 => ("m2-b-null", 2, None),
+        1279 => ("m2-end", 3, Some(40)),
+        1280 => ("m3-start-payload-inline-24!!", 1, Some(30)),
+        2046 => ("m3-b-neg7", 2, Some(-7)),
+        2047 => ("m3-end-payload-long-24-byte!", 3, Some(50)),
+        _ => ("mid", 1, Some(i as i64)),
+    })?;
+    let msr = "FIRST(A.val) AS fa, LAST(A.val) AS la, FIRST(val) AS f0, LAST(val) AS l0, \
+               PREV(FIRST(B.val), 0, -7) AS fd, FIRST(ps) AS fp, LAST(ps) AS lp, \
+               MATCH_NUMBER() AS mn, COUNT(*) AS cnt";
+    let sql = sql_mr(
+        "PARTITION BY ks ",
+        "ks,fa,la,f0,l0,fd,fp,lp,mn,cnt",
+        msr,
+        "A+ B? C",
+        "A AS tag=1, B AS tag=2, C AS tag=3",
+    );
+    let got = check_bounded_parity(&bs, &["ks", "ts"], &sql, 2 << 20, true).await?;
+    let fd: Vec<_> = got
+        .iter()
+        .flat_map(|b| b.column(5).as_primitive::<Int64Type>().iter())
+        .collect();
+    assert_eq!(fd, vec![Some(-7), None, Some(-7)]);
+    let (ctx, p) = ctx_for(false, &bs, &["ks", "ts"], 2 << 20)?;
+    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let mut s = execute_stream(plan.clone(), ctx.task_ctx())?;
+    let _ = futures::future::poll_fn(|cx| std::task::Poll::Ready(s.poll_next_unpin(cx)))
+        .await;
+    drop((s, plan));
+    assert_eq!(p.unwrap().reserved(), 0);
+    // Incumbent pinned at row 0: wins when no C arrives, superseded & GC'd when C arrives.
+    let im = "FIRST(val) AS f0, LAST(val) AS l0, FIRST(ps) AS fp, LAST(ps) AS lp, COUNT(*) AS cnt";
+    let isql = sql_mr(
+        "PARTITION BY ks ",
+        "ks,f0,l0,fp,lp,cnt",
+        im,
+        "^ (A+ C | A)",
+        "A AS tag=1, C AS tag=3",
+    );
+    for has_c in [false, true] {
+        let ibs = mk(&|i| {
+            let p = if i == 0 {
+                "inc-start-long-payload-24!!"
+            } else {
+                "later-payload-long-24-byte!"
+            };
+            (p, if has_c && i == 2047 { 3 } else { 1 }, Some(i as i64))
+        })?;
+        check_bounded_parity(&ibs, &["ks", "ts"], &isql, 2 << 20, false).await?;
+    }
+    // 4 short buffered matches followed by a long non-matching tail: early flush keeps memory bounded.
+    let tail_bs = mk(&|i| {
+        (
+            "tail",
+            if i < 16 && i % 4 == 3 { 3 } else { 1 },
+            Some(i as i64),
+        )
+    })?;
+    let tail_sql = sql_mr(
+        "PARTITION BY ks ",
+        "ks,f0,l0,cnt",
+        "FIRST(ts) AS f0, LAST(ts) AS l0, COUNT(*) AS cnt",
+        "A+ C",
+        "A AS tag=1, C AS tag=3",
+    );
+    check_bounded_parity(&tail_bs, &["ks", "ts"], &tail_sql, 2 << 20, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_slice_agg_folding_and_error_timing() -> Result<()> {
+    const N: usize = 256 * 256;
+    const BIG_DEC: i128 = 90_000_000_000_000_000_000_000_000_000_000_000_000;
+    let bs: Vec<_> = (0..256usize)
+        .map(|b| {
+            let r = b * 256..(b + 1) * 256;
+            let i32c = Int32Array::from_iter(
+                r.clone()
+                    .map(|i| (i % 5 != 0).then_some((i % 97) as i32 - 40)),
+            );
+            let i64c = Int64Array::from_iter(
+                r.clone()
+                    .map(|i| (i % 7 != 0).then_some((i as i64 % 1000) - 500)),
+            );
+            let f64c = Float64Array::from_iter(
+                r.clone()
+                    .map(|i| (i % 3 != 0).then_some((i % 41) as f64 * 0.25)),
+            );
+            // Canceling wrapping Decimal128(38,0) sum: 9e37 + 9e37 - 9e37 -> 9e37.
+            let dec = Decimal128Array::from_iter(r.clone().map(|i| match i {
+                0 | 20000 => Some(BIG_DEC),
+                65534 => Some(-BIG_DEC),
+                _ => None,
+            }))
+            .with_precision_and_scale(38, 0)?;
+            let cols: [(&str, ArrayRef); 6] = [
+                ("ts", i64s(r.clone().map(|i| i as i64))),
+                ("v", i64s(r.map(|i| 1 + i64::from(i + 1 == N)))),
+                ("i32c", Arc::new(i32c)),
+                ("i64c", Arc::new(i64c)),
+                ("f64c", Arc::new(f64c)),
+                ("dec", Arc::new(dec)),
+            ];
+            Ok(RecordBatch::try_from_iter(cols)?)
+        })
+        .collect::<Result<_>>()?;
+    let msr = "SUM(A.i32c) AS s32, AVG(A.i32c) AS a32, MIN(A.i32c) AS mn32, MAX(A.i32c) AS mx32, \
+               COUNT(A.i32c) AS c32, SUM(i64c) AS s64, AVG(i64c) AS a64, MIN(i64c) AS mn64, \
+               MAX(i64c) AS mx64, COUNT(i64c) AS c64, SUM(A.f64c) AS sf, AVG(A.f64c) AS af, \
+               MIN(A.f64c) AS mnf, MAX(A.f64c) AS mxf, COUNT(A.f64c) AS cf, \
+               SUM(A.dec) AS sd, MIN(A.dec) AS mnd, MAX(A.dec) AS mxd, COUNT(A.dec) AS cd";
+    let sel =
+        "s32,a32,mn32,mx32,c32,s64,a64,mn64,mx64,c64,sf,af,mnf,mxf,cf,sd,mnd,mxd,cd";
+    let sql = sql_mr("", sel, msr, "A+ B", "A AS v = 1, B AS v = 2");
+    let got = check_bounded_parity(&bs, &["ts"], &sql, 768 * 1024, true).await?;
+    assert_eq!(
+        got[0].column(15).as_primitive::<Decimal128Type>().value(0),
+        BIG_DEC
+    );
+    // Float64 NaN/+Inf/-Inf + multi-symbol cycle `(A B)+ C` folding across evicted batches.
+    let fv = [
+        Some(1.5),
+        Some(f64::INFINITY),
+        None,
+        Some(f64::NEG_INFINITY),
+        Some(f64::NAN),
+        Some(2.0),
+    ];
+    let cyc_bs: Vec<_> = (0..16usize)
+        .map(|b| {
+            let r = b * 4..(b + 1) * 4;
+            let vs = i64s(
+                r.clone()
+                    .map(|i| if i == 63 { 3 } else { 1 + (i as i64 % 2) }),
+            );
+            let xs = Float64Array::from_iter(r.clone().map(|i| fv[i % fv.len()]));
+            let cols: [(&str, ArrayRef); 4] = [
+                ("ts", i64s(r.clone().map(|i| i as i64))),
+                ("v", vs),
+                ("x", Arc::new(xs)),
+                ("n", i64s(r.map(|i| i as i64))),
+            ];
+            Ok(RecordBatch::try_from_iter(cols)?)
+        })
+        .collect::<Result<_>>()?;
+    let cm_s = "SUM(x) AS sx, AVG(x) AS ax, MIN(x) AS mnx, MAX(x) AS mxx, SUM(A.n) AS sa, SUM(B.n) AS sb";
+    let cyc_sql = sql_mr(
+        "",
+        "sx,ax,mnx,mxx,sa,sb",
+        cm_s,
+        "^ (A B)+ C",
+        "A AS v=1, B AS v=2, C AS v=3",
+    );
+    let (cg, cm) = run_raw(&cyc_bs, &["ts"], &cyc_sql, 0, false).await?;
+    let (ce, _) = run_raw(&cyc_bs, &["ts"], &cyc_sql, 0, true).await?;
+    assert!(fmt_batches(&cg) == fmt_batches(&ce) && (cm.0, cm.1) == (0, 0));
+    // Decimal128 AVG error timing: failing candidate across evicted batches must not overflow.
+    let dsql = sql_mr("", "ad", "AVG(A.d) AS ad", "A+ B", "A AS v = 1, B AS v = 2");
+    for matches in [false, true] {
+        let dbs: Vec<_> = (0..16usize)
+            .map(|b| {
+                let r = b * 16..(b + 1) * 16;
+                let d = Decimal128Array::from(vec![Some(2_000_000_000_000_i128); 16])
+                    .with_precision_and_scale(10, 0)?;
+                let cols: [(&str, ArrayRef); 3] = [
+                    ("ts", i64s(r.clone().map(|i| i as i64))),
+                    ("v", i64s(r.map(|i| 1 + i64::from(matches && i == 255)))),
+                    ("d", Arc::new(d)),
+                ];
+                Ok(RecordBatch::try_from_iter(cols)?)
+            })
+            .collect::<Result<_>>()?;
+        let (en, di) = (
+            run_raw(&dbs, &["ts"], &dsql, 0, false).await,
+            run_raw(&dbs, &["ts"], &dsql, 0, true).await,
+        );
+        if matches {
+            assert!(en.is_err() && di.is_err());
+        } else {
+            let (rows, dm) = en?;
+            assert!(rows.iter().all(|b| b.num_rows() == 0) && dm.0 == 0 && dm.2 > 0);
+            assert!(di?.0.iter().all(|b| b.num_rows() == 0));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn negative_gates_keep_unsupported_queries_off_pruning() -> Result<()> {
+    let it = Arc::new(Field::new("item", DataType::Int64, false));
+    let lv_bs: Vec<_> = (0..8i64)
+        .map(|b| {
+            let (o, s) = (vec![0; 8].into(), vec![1; 8].into());
+            let lv: ArrayRef =
+                Arc::new(ListViewArray::try_new(it.clone(), o, s, i64s([7]), None)?);
+            let cols = [
+                ("lv", lv),
+                ("ts", i64s(b * 8..b * 8 + 8)),
+                ("v", i64s((0..8).map(|j| 1 + i64::from(b == 7 && j == 7)))),
+            ];
+            Ok(RecordBatch::try_from_iter(cols)?)
+        })
+        .collect::<Result<_>>()?;
+    let all_rows = "SELECT ts, mn FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES MATCH_NUMBER() AS mn \
+                    ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS v = 1, B AS v = 2)";
+    let mk_q = |p, s, m| sql_mr(p, s, m, "A+ B", "A AS v = 1, B AS v = 2");
+    let cases = [
+        ("all_rows", &["ts"][..], all_rows.to_string()),
+        (
+            "lv_edge",
+            &["ts"][..],
+            mk_q("", "fl,cnt", "FIRST(lv) AS fl, COUNT(*) AS cnt"),
+        ),
+        (
+            "lv_pass",
+            &["lv", "ts"][..],
+            mk_q("PARTITION BY lv ", "lv,cnt", "COUNT(*) AS cnt"),
+        ),
+        (
+            "logical_offset",
+            &["ts"][..],
+            mk_q("", "fa,cnt", "FIRST(A.v, 1) AS fa, COUNT(*) AS cnt"),
+        ),
+        (
+            "physical_shift",
+            &["ts"][..],
+            mk_q("", "pa,cnt", "PREV(LAST(A.v), 1) AS pa, COUNT(*) AS cnt"),
+        ),
+    ];
+    for (label, sort, sql) in cases {
+        let (g, m) = run_raw(&lv_bs, sort, &sql, 0, false).await?;
+        let (e, _) = run_raw(&lv_bs, sort, &sql, 0, true).await?;
+        assert_eq!(fmt_batches(&g), fmt_batches(&e), "{label}");
+        assert!(m.0 > 0, "{label} must stay gated off: {m:?}");
     }
     Ok(())
 }

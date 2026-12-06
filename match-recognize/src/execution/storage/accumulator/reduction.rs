@@ -267,11 +267,27 @@ impl CompactReductions {
             f.count == 0 || f.last.as_u64() - f.first.as_u64() + 1 == f.count
         });
         let column = summary.input_column().expect("bound reduction input");
+        let pre_folded = (self.rows == 0)
+            .then(|| selected.pre_folded.and_then(|p| p.get(self.field)))
+            .flatten()
+            .filter(|(folded, _)| *folded > selected.start);
+        if let Some((_, carry)) = pre_folded {
+            output.seed_reduction(self.field, carry)?;
+        }
         if let Some(facts) = contiguous {
             if facts.count == 0 {
                 return Ok((true, 1));
             }
             let total = facts.count as usize;
+            if let Some((folded, _)) = pre_folded {
+                self.rows = folded
+                    .as_u64()
+                    .saturating_sub(facts.first.as_u64())
+                    .min(facts.count) as usize;
+                if self.rows == total {
+                    return Ok((true, 1));
+                }
+            }
             let available = total - self.rows;
             let absolute = absolute_row_to_usize(facts.first, "compact aggregate input")?
                 + self.rows;
@@ -292,6 +308,22 @@ impl CompactReductions {
         let history = selected.history()?;
         let start_abs = absolute_row_to_usize(selected.start, "compact aggregate input")?;
         let total = selected.expected_steps.as_u64() as usize;
+        if let Some((folded, _)) = pre_folded {
+            let mut left = (folded.as_u64() - selected.start.as_u64()).min(total as u64);
+            self.rows = left as usize;
+            while left > 0 && self.run < history.runs.len() {
+                let steps = history.runs[self.run].steps().as_u64();
+                if left < steps {
+                    self.offset = left;
+                    break;
+                }
+                left -= steps;
+                self.run += 1;
+            }
+            if self.rows == total {
+                return Ok((true, 1));
+            }
+        }
         let mut remaining = budget;
         let mut work = 0usize;
         while self.rows < total && remaining > 0 {

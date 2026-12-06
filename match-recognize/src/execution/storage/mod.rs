@@ -25,5 +25,5 @@ mod output;
 pub(crate) use datafusion_hash_grouped_order::gather::{
     canonical_interleave_type, contains_run_end_encoded, retype_gather_data,
 };
-pub(crate) use output::PendingOutput;
+pub(crate) use output::{PendingOutput, ReductionCarry};
 mod row_presence;

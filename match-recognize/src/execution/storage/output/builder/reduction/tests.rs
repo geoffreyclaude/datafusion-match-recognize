@@ -48,12 +48,12 @@ fn run(op: Op, source: ArrayRef, ty: DataType, chunks: &[usize]) -> Result<Scala
     }
     assert_eq!(source.len(), first);
     column.reserve(spec)?;
-    Ok(match (&column.result, ty) {
-        (PrimitiveResult::Int32(c), _) => ScalarValue::Int32(c.carry),
-        (PrimitiveResult::Int64(c), _) => ScalarValue::Int64(c.carry),
-        (PrimitiveResult::Float64(c), _) => ScalarValue::Float64(c.carry),
-        (PrimitiveResult::Decimal128(c), DataType::Decimal128(p, s)) => {
-            ScalarValue::Decimal128(c.carry, p, s)
+    Ok(match (column.carry.value, ty) {
+        (WinningValue::Int32(c), _) => ScalarValue::Int32(c),
+        (WinningValue::Int64(c), _) => ScalarValue::Int64(c),
+        (WinningValue::Float64(c), _) => ScalarValue::Float64(c),
+        (WinningValue::Decimal128(c), DataType::Decimal128(p, s)) => {
+            ScalarValue::Decimal128(c, p, s)
         }
         _ => unreachable!(),
     })
@@ -177,7 +177,7 @@ fn selected_reduction_denial_preserves_retry_and_register_output() -> Result<()>
         f64::from_bits(0xfff8_0000_0000_0067),
     ]));
     assert!(column.update(&summary, &src, 0, 3, &memory).is_err());
-    assert_eq!(column.non_null, 0);
+    assert_eq!(column.carry.non_null, 0);
     drop(block);
     let finite: ArrayRef = Arc::new(Float64Array::from(vec![8.0, 4.0]));
     column.update(&summary, &finite, 0, 2, &memory)?;
@@ -186,24 +186,18 @@ fn selected_reduction_denial_preserves_retry_and_register_output() -> Result<()>
     assert!(column.reserve(spec).is_err());
     drop(block);
     column.reserve(spec)?;
-    let PrimitiveResult::Float64(c) = &column.result else {
-        unreachable!()
-    };
-    assert_eq!(c.carry, Some(6.0));
+    assert_eq!(column.carry.value, WinningValue::Float64(Some(6.0)));
     column.append_reserved(Op::Avg);
     column.set(spec, WinningValue::Float64(Some(-0.0)))?;
     assert!(column.set(spec, WinningValue::Int64(Some(3))).is_err());
     column.reserve(spec)?;
-    let PrimitiveResult::Float64(c) = &column.result else {
+    let WinningValue::Float64(c) = column.carry.value else {
         unreachable!()
     };
-    assert_eq!(c.carry.unwrap().to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(c.unwrap().to_bits(), (-0.0_f64).to_bits());
     column.append_reserved(Op::Avg);
     column.reserve(spec)?;
-    let PrimitiveResult::Float64(c) = &column.result else {
-        unreachable!()
-    };
-    assert!(c.carry.is_none());
+    assert_eq!(column.carry.value, WinningValue::Float64(None));
     drop(column);
     assert_eq!(pool.reserved(), 0);
     Ok(())
@@ -256,10 +250,10 @@ fn selected_float_single_nan_or_infinity_needs_no_group_scratch() -> Result<()> 
                 &memory,
             )?;
         }
-        let PrimitiveResult::Float64(value) = &column.result else {
+        let WinningValue::Float64(value) = column.carry.value else {
             unreachable!()
         };
-        assert_eq!(value.carry.unwrap().to_bits(), expected.to_bits());
+        assert_eq!(value.unwrap().to_bits(), expected.to_bits());
         assert_eq!(pool.reserved(), 0);
     }
     Ok(())

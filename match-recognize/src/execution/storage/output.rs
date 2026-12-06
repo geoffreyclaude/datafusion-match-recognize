@@ -18,6 +18,7 @@
 mod builder;
 mod encoder;
 
+pub(crate) use builder::ReductionCarry;
 pub(super) use builder::{OutputBatchBuilder, VIRTUAL_DEFAULT_COORD};
 pub(crate) use encoder::{
     CheckedSelectedPath, SelectedPathFillOrder, SelectedPathValidation,

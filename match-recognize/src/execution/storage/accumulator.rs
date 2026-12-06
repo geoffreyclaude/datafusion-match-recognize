@@ -874,8 +874,8 @@ impl MatchAccumulator {
         m
     }
 
-    /// True when `ONE ROW PER MATCH` count/`MATCH_NUMBER()` summaries emit with
-    /// no input columns and no `HistoryBuffer`/`FlushSource` reads.
+    /// True when `ONE ROW PER MATCH` count/metadata summaries emit with no
+    /// input columns, no edges, and no `HistoryBuffer`/`FlushSource` reads.
     pub(crate) fn supports_zero_history_count_output(&self) -> bool {
         self.supports_compact_selected
             && !self.output.needs_input_gather()
@@ -884,11 +884,31 @@ impl MatchAccumulator {
             && matches!(
                 &self.finalizer,
                 OutputFinalizerRuntime::DirectCounts {
+                    summaries,
                     has_reductions: false,
                     needs_edge_finalization: false,
                     ..
-                }
+                } if summaries.iter().all(|s| s.edge().is_none())
             )
+    }
+
+    pub(crate) fn direct_summaries(&self) -> &[ExecutableDirectCountSummary] {
+        match &self.finalizer {
+            OutputFinalizerRuntime::DirectCounts { summaries, .. } => summaries,
+            OutputFinalizerRuntime::Rows => &[],
+        }
+    }
+
+    pub(crate) fn pinned_input_columns(&self) -> Vec<usize> {
+        let mut cols = self.output.passthrough_input_indices().to_vec();
+        cols.extend(
+            self.direct_summaries()
+                .iter()
+                .filter_map(|s| s.edge().map(|e| e.input_column)),
+        );
+        cols.sort_unstable();
+        cols.dedup();
+        cols
     }
 
     /// Returns the minimum absolute row index currently buffered in the accumulator.

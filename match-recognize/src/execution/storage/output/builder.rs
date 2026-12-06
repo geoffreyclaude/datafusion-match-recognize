@@ -48,6 +48,7 @@ pub(in crate::execution::storage) use gather::VIRTUAL_DEFAULT_COORD;
 
 mod assembly;
 mod reduction;
+pub(crate) use reduction::ReductionCarry;
 
 /// Native one-row output retains its cardinality when every measure is projected away.
 enum SummaryOutputStorage {
@@ -93,6 +94,10 @@ pub(in crate::execution::storage) struct OutputBatchBuilder {
 impl OutputBatchBuilder {
     pub(in crate::execution::storage) fn needs_input_gather(&self) -> bool {
         self.rows_without_input.is_none()
+    }
+
+    pub(in crate::execution::storage) fn passthrough_input_indices(&self) -> &[usize] {
+        self.stream.spec().passthrough_input_indices()
     }
 
     pub(in crate::execution::storage) fn needs_compact_classifier(&self) -> bool {

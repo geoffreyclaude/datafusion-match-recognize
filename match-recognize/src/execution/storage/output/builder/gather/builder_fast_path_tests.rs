@@ -613,7 +613,10 @@ fn source_resolution_locates_current_and_retained_rows_without_cloning() {
     let source = FlushSource::try_new(&batches, 0, None, Some(0)).unwrap();
     let (batch, row) = source.locate(1, &mut completed).unwrap();
     assert_eq!(row, 1);
-    assert!(std::ptr::eq(source.batch(batch).unwrap(), batches.batch(0)));
+    assert!(Arc::ptr_eq(
+        source.column(batch, 0).unwrap(),
+        batches.batch(0).column(0)
+    ));
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
     let reservation = MemoryConsumer::new("output-builder-history-test").register(&pool);
@@ -1067,23 +1070,32 @@ fn large_source_index_is_accounted_reused_and_released() -> Result<()> {
     let memory = MemoryConsumer::new("large-gather-source-index").register(&pool);
     let mut sources = GatherSources::default();
     for index in 0..33 {
-        assert_eq!(sources.index(SourceBatch::History(index), &memory)?, index);
+        assert_eq!(
+            sources.index(SourceBatch::History(HistoryBatchRef::Live(index)), &memory)?,
+            index
+        );
     }
     let blocker = memory.new_empty();
     blocker.try_grow(2 * 1024 * 1024 - pool.reserved())?;
     assert!(matches!(
-        sources.index(SourceBatch::History(33), &memory),
+        sources.index(SourceBatch::History(HistoryBatchRef::Live(33)), &memory),
         Err(DataFusionError::ResourcesExhausted(_)),
     ));
     assert_eq!(sources.batches.len(), 33);
     assert!(sources.indices.is_empty());
     blocker.free();
     for index in 33..BATCHES {
-        assert_eq!(sources.index(SourceBatch::History(index), &memory)?, index);
+        assert_eq!(
+            sources.index(SourceBatch::History(HistoryBatchRef::Live(index)), &memory)?,
+            index
+        );
     }
     let retained = memory.size();
     for index in (0..BATCHES).rev() {
-        assert_eq!(sources.index(SourceBatch::History(index), &memory)?, index);
+        assert_eq!(
+            sources.index(SourceBatch::History(HistoryBatchRef::Live(index)), &memory)?,
+            index
+        );
     }
     assert_eq!(sources.batches.len(), BATCHES);
     assert_eq!(sources.indices.len(), BATCHES);
