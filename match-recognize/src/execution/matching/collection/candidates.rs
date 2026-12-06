@@ -65,13 +65,37 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             .take_yield_if_due_hot(self.yield_policy)
     }
 
+    pub(super) fn replay_free_pruning_active(&self) -> bool {
+        if !self.matcher.program.config().replay_free_pruning {
+            return false;
+        }
+        let variant = self.variant();
+        variant.automaton().min_match_rows() > 0
+            && variant
+                .lane_scan_program()
+                .is_some_and(|program| program.exact_capacity)
+    }
+
     fn promote_local_lane(&mut self) -> Result<()> {
-        self.scan_ctx.promote_local_lane_continuation(
+        let replay_free_pruning = self.replay_free_pruning_active();
+        if self.scan_ctx.promote_local_lane_continuation(
             absolute_row_from_usize(self.setup.provider_origin, "lane provider origin")?,
             absolute_row_from_usize(self.read_end_row, "lane provider end")?,
             self.matcher.program.config().max_prev_offset,
             self.setup.final_flush,
-        )
+            replay_free_pruning,
+        )? {
+            self.metrics.replay_floor_advances.add(1);
+        }
+        Ok(())
+    }
+
+    fn checkpoint_live_continuation(&mut self) -> Result<()> {
+        let replay_free_pruning = self.replay_free_pruning_active();
+        if self.scan_ctx.checkpoint_continuation(replay_free_pruning)? {
+            self.metrics.replay_floor_advances.add(1);
+        }
+        Ok(())
     }
 
     /// Terminate candidate ownership without replacing the primary error.
@@ -94,21 +118,36 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
     pub(super) fn finish_candidate_and_advance(&mut self, next_row: usize) -> Result<()> {
         // Share failed starts inside the candidate window, while allowing their
         // continuations to read the Halo or anchor-trimmed tail.
+        let scan_end = self
+            .setup
+            .provider_origin
+            .saturating_add(self.scan_ctx.scan_state.current_row);
+        let static_failure_handoff = matches!(
+            self.skip_direct,
+            SkipDirect::StaticFailure(row) if row == self.row_idx
+        );
+        // Seed `StaticStartSearch` from `next_row` (never a hardcoded
+        // `self.row_idx + 1` that would undo a replay-floor jump), and skip
+        // creating a search when the safe next-start floor already reached or
+        // passed the scanned extent or a mandatory `^` ends further starts.
         if next_row < self.end_row
             && self.scan_ctx.static_start_search.is_none()
             && self.min_match_rows > 0
             && self.matcher.program.can_skip_candidate_evaluation()
+            && !self
+                .variant()
+                .automaton()
+                .has_mandatory_start_anchor_prefix()
             && let Some(program) = self.variant().lane_scan_program()
             && program.payload_symbols == 0
             && let Some(threshold) = graph_work_threshold(program)
-            && (matches!(self.skip_direct, SkipDirect::StaticFailure(row) if row == self.row_idx)
-                || (self.setup.provider_origin + self.scan_ctx.scan_state.current_row)
-                    .saturating_sub(self.row_idx)
-                    >= threshold)
+            && (static_failure_handoff
+                || (next_row < scan_end
+                    && scan_end.saturating_sub(self.row_idx) >= threshold))
         {
             self.scan_ctx.static_start_search = StaticStartSearch::try_new(
                 self.variant(),
-                self.row_idx + 1,
+                next_row,
                 self.end_row,
                 self.read_end_row,
                 self.setup.final_flush,
@@ -264,9 +303,13 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
     pub(super) fn drive_window(&mut self) -> Result<ComputeStep> {
         let variant = self.variant();
         let lane_program = variant.enabled_lane_scan_program(self.matcher);
+        // Route replay-free open heads directly to `LaneRunner` to eliminate
+        // first-batch double-scan and avoid `DirectLinearCursor::seed_lane`
+        // handoff transfer.
         let supports_direct = lane_program.is_some_and(|program| {
             program.supports_direct_loop() && !program.requires_partition_end()
-        });
+        }) && (!self.replay_free_pruning_active()
+            || self.setup.final_flush);
         self.inline_only &= !self.matcher.program.config().compact_paths_disabled
             && self.min_match_rows != 0
             && supports_direct;
@@ -464,19 +507,26 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         let local_lane = self.scan_ctx.lane_candidate_is_live()
             && !self.scan_ctx.has_live_continuation();
         if local_lane && !self.scan_ctx.selection_is_open() {
-            match self
-                .scan_ctx
-                .lane_scan_state()
-                .and_then(|state| state.incumbent())
-            {
+            let lane_state = self.scan_ctx.lane_scan_state();
+            match lane_state.and_then(|state| state.incumbent()) {
                 None => {
-                    return Ok(Step::Failed(self.row_idx.checked_add(1).ok_or_else(
-                        || {
-                            DataFusionError::ResourcesExhausted(
-                                "MATCH_RECOGNIZE candidate start exceeds usize".into(),
-                            )
-                        },
-                    )?));
+                    let min_next = self.row_idx.checked_add(1).ok_or_else(|| {
+                        DataFusionError::ResourcesExhausted(
+                            "MATCH_RECOGNIZE candidate start exceeds usize".into(),
+                        )
+                    })?;
+                    let next = match lane_state.and_then(|state| state.replay_floor()) {
+                        Some(floor) => {
+                            let floor =
+                                absolute_row_to_usize(floor, "lane replay floor")?;
+                            if floor > min_next {
+                                self.metrics.replay_floor_advances.add(1);
+                            }
+                            floor.max(min_next)
+                        }
+                        None => min_next,
+                    };
+                    return Ok(Step::Failed(next));
                 }
                 Some(candidate) if self.out.max_next_offset().is_zero() => {
                     return Ok(Step::Selected(ScanWinner::Lane(candidate)));
@@ -487,7 +537,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         if local_lane {
             self.promote_local_lane()?;
         } else {
-            self.scan_ctx.checkpoint_continuation()?;
+            self.checkpoint_live_continuation()?;
         }
         self.resolve_completed_candidate()
     }
@@ -852,7 +902,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         {
             self.promote_local_lane()?;
         } else if self.scan_ctx.has_live_continuation() {
-            self.scan_ctx.checkpoint_continuation()?;
+            self.checkpoint_live_continuation()?;
         } else {
             let row = checked_provider_row(
                 self.row_idx,
@@ -1288,83 +1338,94 @@ mod tests {
     fn anchor_trimmed_failed_run_shares_starts_with_linear_work() -> Result<()> {
         // B occurs after a hole, so the long A+ prefix cannot reach it. A later
         // short A B is the only match. The last B trims eligible starts.
-        for rows in [2048, 8192] {
-            let mut a = vec![true; rows];
-            a[rows - 4] = false;
-            a[rows - 2..].fill(false);
-            let mut b = vec![false; rows];
-            b[rows - 2] = true;
-            let mut driver = ab_fixture(a, b)?;
-            let plan = PackedAnchors {
-                column: 3,
-                clauses: driver
-                    .matcher
-                    .program
-                    .base_variant()
-                    .automaton()
-                    .required_anchors()
-                    .iter()
-                    .map(|c| crate::nfa::RequiredAnchor {
-                        mask: c.mask << 1,
-                        ..*c
-                    })
-                    .collect(),
-                start_mask: 2,
-                bounded_jump: false,
-            };
-            driver.matcher.program.packed_anchors = Some(Arc::new(plan));
-            let mut searched = false;
-            let mut completed = false;
-            for _ in 0..rows * 32 {
-                let step = driver.step(YieldPolicy::from_test_budget(7), None)?;
-                let scan = candidates(&mut driver);
-                if let Some(mut search) = scan.scan_ctx.static_start_search.take() {
-                    // The search must be bound to the cutoff's smaller start
-                    // window, not the restored outer end_row.
-                    let error = search
-                        .advance(
-                            &scan.setup.provider,
-                            0,
-                            rows,
-                            None,
-                            &mut scan.scan_ctx.scan_state.governor,
-                            YieldPolicy::Disabled,
-                            || false,
-                        )
-                        .unwrap_err();
-                    assert!(
-                        error
-                            .to_string()
-                            .contains("input window changed across suspension")
-                    );
-                    scan.scan_ctx.static_start_search = Some(search);
-                    searched = true;
+        // With replay-free advance disabled, StaticStartSearch binds to the
+        // cutoff's smaller start window; with it enabled, GreedyPrefix jumps
+        // past the failed A+ run without allocating StaticStartSearch.
+        for disable_replay_free in [true, false] {
+            for rows in [2048, 8192] {
+                let mut a = vec![true; rows];
+                a[rows - 4] = false;
+                a[rows - 2..].fill(false);
+                let mut b = vec![false; rows];
+                b[rows - 2] = true;
+                let mut driver = ab_fixture(a, b)?;
+                driver.matcher.program.config.replay_free_advance_disabled =
+                    disable_replay_free;
+                let plan = PackedAnchors {
+                    column: 3,
+                    clauses: driver
+                        .matcher
+                        .program
+                        .base_variant()
+                        .automaton()
+                        .required_anchors()
+                        .iter()
+                        .map(|c| crate::nfa::RequiredAnchor {
+                            mask: c.mask << 1,
+                            ..*c
+                        })
+                        .collect(),
+                    start_mask: 2,
+                    bounded_jump: false,
+                };
+                driver.matcher.program.packed_anchors = Some(Arc::new(plan));
+                let mut searched = false;
+                let mut completed = false;
+                for _ in 0..rows * 32 {
+                    let step = driver.step(YieldPolicy::from_test_budget(7), None)?;
+                    let scan = candidates(&mut driver);
+                    if let Some(mut search) = scan.scan_ctx.static_start_search.take() {
+                        // The search must be bound to the cutoff's smaller start
+                        // window, not the restored outer end_row.
+                        let error = search
+                            .advance(
+                                &scan.setup.provider,
+                                0,
+                                rows,
+                                None,
+                                &mut scan.scan_ctx.scan_state.governor,
+                                YieldPolicy::Disabled,
+                                || false,
+                            )
+                            .unwrap_err();
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("input window changed across suspension")
+                        );
+                        scan.scan_ctx.static_start_search = Some(search);
+                        searched = true;
+                    }
+                    if step == ComputeStep::Complete {
+                        completed = true;
+                        break;
+                    }
                 }
-                if step == ComputeStep::Complete {
-                    completed = true;
-                    break;
+                assert!(completed);
+                assert_eq!(searched, disable_replay_free);
+                if !disable_replay_free {
+                    assert!(driver.metrics.replay_floor_advances.value() > 0);
                 }
+                let scan = driver.scratch.as_ref().unwrap();
+                assert_eq!(scan.partition.next_match_number, 2);
+                assert!(
+                    scan.scan_state.governor.progress_epoch_for_observation()
+                        < (rows * 128) as u64,
+                    "failed starts must share the long prefix"
+                );
+                driver.flush_output(rows, true, None)?;
+                let output = driver.concat_output();
+                use datafusion::arrow::array::AsArray;
+                use datafusion::arrow::datatypes::UInt32Type;
+                assert_eq!(
+                    output
+                        .column(0)
+                        .as_primitive::<UInt32Type>()
+                        .values()
+                        .as_ref(),
+                    &[rows as u32 - 3, rows as u32 - 2]
+                );
             }
-            assert!(completed && searched);
-            let scan = driver.scratch.as_ref().unwrap();
-            assert_eq!(scan.partition.next_match_number, 2);
-            assert!(
-                scan.scan_state.governor.progress_epoch_for_observation()
-                    < (rows * 128) as u64,
-                "failed starts must share the long prefix"
-            );
-            driver.flush_output(rows, true, None)?;
-            let output = driver.concat_output();
-            use datafusion::arrow::array::AsArray;
-            use datafusion::arrow::datatypes::UInt32Type;
-            assert_eq!(
-                output
-                    .column(0)
-                    .as_primitive::<UInt32Type>()
-                    .values()
-                    .as_ref(),
-                &[rows as u32 - 3, rows as u32 - 2]
-            );
         }
         Ok(())
     }

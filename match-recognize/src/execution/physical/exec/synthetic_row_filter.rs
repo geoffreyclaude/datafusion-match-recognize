@@ -180,6 +180,8 @@ impl MatchRecognizePatternExec {
             &bound,
             self.policy.pattern_compile_limits,
             self.policy.compact_paths_disabled,
+            self.policy.replay_free_disabled,
+            self.raw_float_groups,
         );
         Ok(Self::new(bound, policy).with_raw_float_groups(self.raw_float_groups))
     }

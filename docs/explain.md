@@ -145,6 +145,7 @@ latency to the matcher.
 | Metric | What it measures |
 | --- | --- |
 | `input_rows`, `input_batches` | Rows and nonempty batches accepted by the matcher stream. |
+| `replay_batches`, `replay_prepared_rows`, `replay_floor_advances` | Physical heads that replayed already-read rows from history (including EOF passes), already-read overlap rows re-prepared from history (`origin - start`, excluding new rows `end - origin`), and replay-floor advances past the default restart or post-accept cursor. |
 | `matches_emitted`, `output_rows` | Selected matches that emit at least one row, and rows the matcher returns to its parent. |
 | `output_rows_skew` | DataFusion's imbalance in output rows across execution partitions. A single partition reports 0%. |
 | `elapsed_compute` | Time spent in matcher stream polls, including input admission, matching and output. The matcher stream excludes time spent polling the upstream operator and time suspended between polls. |

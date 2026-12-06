@@ -18,6 +18,7 @@
 //! Buffer management remains in `storage`, asynchronous polling in `stream`,
 //! NFA execution in `matching`, and partition scheduling in `processor`.
 
+pub(crate) mod compaction;
 pub(crate) mod coordinates;
 pub(crate) mod decimal;
 pub(crate) mod expression;

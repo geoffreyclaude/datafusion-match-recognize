@@ -372,13 +372,17 @@ impl PatternMatcher {
         );
         session.ctx.symbols.pre_checks.fill(true);
         session.ctx.symbols.or_passes.fill(false);
-        session.ctx.begin_continuation(
-            match_start,
-            coordinates.provider_origin_abs,
-            coordinates.provider_end,
-            self.program.config().max_prev_offset,
-            session.range.has_virtual_row,
-        )
+        session
+            .ctx
+            .begin_continuation(
+                match_start,
+                coordinates.provider_origin_abs,
+                coordinates.provider_end,
+                self.program.config().max_prev_offset,
+                session.range.has_virtual_row,
+                false,
+            )
+            .map(|_| ())
     }
 
     /// Run the shared scan driver using the selected thread buffers.

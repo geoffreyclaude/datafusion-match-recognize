@@ -33,7 +33,7 @@ pub(crate) fn admission_with_anchors(
     allow_empty_fallback: bool,
 ) -> Result<LaneBoundaryAnchors, ReachabilityRejection> {
     if compiled.has_anchors() {
-        return admit_boundary_anchored(compiled);
+        return admit_boundary_anchored(compiled, relationships);
     }
     let mut has_possessive_controls = false;
     for state in compiled.nfa().states() {
@@ -71,6 +71,7 @@ pub(crate) fn admission_with_anchors(
 /// closed input. General retains patterns with anchor-dependent interior dispatch.
 fn admit_boundary_anchored(
     compiled: &CompiledAutomaton,
+    relationships: &SymbolRelationships,
 ) -> Result<LaneBoundaryAnchors, ReachabilityRejection> {
     if compiled.min_match_rows() == 0 {
         return Err(ReachabilityRejection::Graph);
@@ -99,10 +100,11 @@ fn admit_boundary_anchored(
     {
         return Err(ReachabilityRejection::Graph);
     }
-    for state in nfa.states() {
-        if !state.possessive_transition_controls().is_empty() {
-            return Err(ReachabilityRejection::Graph);
-        }
+    let has_possessive_controls = nfa
+        .states()
+        .any(|state| !state.possessive_transition_controls().is_empty());
+    if has_possessive_controls && compiled.has_end_anchor() {
+        return Err(ReachabilityRejection::Graph);
     }
 
     // Collect every consuming-edge target reachable from `start` under
@@ -194,6 +196,31 @@ fn admit_boundary_anchored(
             &mut visited_target,
             &mut queue,
         ) {
+            return Err(ReachabilityRejection::Graph);
+        }
+    }
+    // Every reachable interior state above has anchor-independent dispatch
+    // and acceptance; without `$`, redundant possessive controls whose
+    // continue/exit states are anchor-independent (such as optimizer-promoted
+    // `A++` in `^ (A+ B | A)`) preserve exact Lane order.
+    if has_possessive_controls {
+        use AnchorEnvironment::{
+            PhysicalInterior as Int, PhysicalStart as Start, VirtualEnd as End,
+        };
+        let controls_anchor_free = nfa.states().all(|state| {
+            state.possessive_transition_controls().iter().all(|c| {
+                [c.continue_state(), c.exit_state()].into_iter().all(|s| {
+                    let interior = compiled.anchor_dispatch_closure(Int, s);
+                    compiled.anchor_dispatch_closure(Start, s) == interior
+                        && compiled.anchor_dispatch_closure(End, s) == interior
+                        && compiled.anchor_first_accepting_state(Start, s)
+                            == compiled.anchor_first_accepting_state(Int, s)
+                })
+            })
+        });
+        if !controls_anchor_free
+            || !possessive_controls_are_redundant(compiled, relationships)
+        {
             return Err(ReachabilityRejection::Graph);
         }
     }

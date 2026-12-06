@@ -44,7 +44,7 @@ impl PartitionKeySchema {
 pub(crate) struct PartitionKeyBatch {
     pub(crate) values: RecordBatch,
     pub(crate) grouped: Option<Box<GroupedRanges>>,
-    _schema_owner: Option<Arc<PartitionKeySchema>>,
+    schema_owner: Option<Arc<PartitionKeySchema>>,
     _memory: MemoryReservation,
     // Replay keys can outlive history and may alias a sliced input column.
     _shared_backing: Option<Arc<MemoryReservation>>,
@@ -56,7 +56,7 @@ impl PartitionKeyBatch {
         Arc::new(Self {
             values,
             grouped: None,
-            _schema_owner: None,
+            schema_owner: None,
             _memory: memory,
             _shared_backing: None,
         })
@@ -74,7 +74,7 @@ impl PartitionKeyBatch {
         Arc::new(Self {
             values: RecordBatch::new_empty(schema),
             grouped: Some(grouped),
-            _schema_owner: None,
+            schema_owner: None,
             _memory: memory,
             _shared_backing: None,
         })
@@ -92,7 +92,7 @@ impl PartitionKeyBatch {
         Arc::new(Self {
             values,
             grouped,
-            _schema_owner: Some(schema_owner),
+            schema_owner: Some(schema_owner),
             _memory: memory,
             _shared_backing: shared_backing,
         })
@@ -158,6 +158,10 @@ impl PartitionKeyRows {
 pub(crate) struct OwnedPartitionKey {
     batch: Option<Arc<PartitionKeyBatch>>,
     row: usize,
+    /// Preserved group-start ID when compacted from a `GroupedRanges` batch so
+    /// `continues_open_tail` still matches grouped continuations after the
+    /// original batch and its `GroupedRanges` are dropped.
+    compacted_group_start: Option<usize>,
 }
 
 impl std::fmt::Debug for OwnedPartitionKey {
@@ -179,6 +183,7 @@ pub(crate) fn shared_empty_partition_key() -> PartitionKey {
         Arc::new(OwnedPartitionKey {
             batch: None,
             row: 0,
+            compacted_group_start: None,
         })
     }))
 }
@@ -204,10 +209,73 @@ impl OwnedPartitionKey {
         Ok(Arc::new(Self {
             batch: Some(batch),
             row,
+            compacted_group_start: None,
+        }))
+    }
+
+    /// Compact into an owned 1-row `PartitionKeyBatch` with its own persistent
+    /// `MemoryReservation` (`_shared_backing: None`), detaching nested views.
+    pub(crate) fn compact_single_row(
+        &self,
+        state_memory: &MemoryReservation,
+    ) -> Result<PartitionKey> {
+        let Some(batch) = self.batch.as_ref() else {
+            return Ok(shared_empty_partition_key());
+        };
+        let compacted_group_start = self.group_start();
+        if batch.values.num_columns() == 0 {
+            return Ok(match compacted_group_start {
+                None => shared_empty_partition_key(),
+                Some(_) => Arc::new(Self {
+                    batch: None,
+                    row: 0,
+                    compacted_group_start,
+                }),
+            });
+        }
+        let source_row = if batch.grouped.is_some() { 0 } else { self.row };
+        let columns: Vec<_> = batch
+            .values
+            .columns()
+            .iter()
+            .map(|c| {
+                crate::execution::common::compaction::compact_single_row_array(
+                    c, source_row,
+                )
+            })
+            .collect::<Result<_>>()?;
+        let vec_bytes = columns
+            .capacity()
+            .checked_mul(size_of::<datafusion::arrow::array::ArrayRef>())
+            .ok_or_else(key_memory_overflow)?;
+        let opts = datafusion::arrow::record_batch::RecordBatchOptions::new()
+            .with_row_count(Some(1));
+        let values =
+            RecordBatch::try_new_with_options(batch.values.schema(), columns, &opts)?;
+        let retained = datafusion::common::utils::memory::RecordBatchMemoryCounter::new()
+            .count_batch_with_array_overhead(&values)
+            .checked_add(vec_bytes)
+            .and_then(|b| b.checked_add(size_of::<PartitionKeyBatch>()))
+            .ok_or_else(key_memory_overflow)?;
+        let memory = state_memory.new_empty();
+        memory.try_grow(retained)?;
+        Ok(Arc::new(Self {
+            batch: Some(Arc::new(PartitionKeyBatch {
+                values,
+                grouped: None,
+                schema_owner: batch.schema_owner.clone(),
+                _memory: memory,
+                _shared_backing: None,
+            })),
+            row: 0,
+            compacted_group_start,
         }))
     }
 
     pub(crate) fn group_start(&self) -> Option<usize> {
+        if self.compacted_group_start.is_some() {
+            return self.compacted_group_start;
+        }
         self.batch
             .as_ref()?
             .grouped
@@ -308,4 +376,89 @@ pub(crate) fn key_memory_overflow() -> DataFusionError {
     DataFusionError::ResourcesExhausted(
         "MATCH_RECOGNIZE partition-key memory exceeds usize".into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::storage::buffer::GroupedRanges;
+    use datafusion::arrow::{array::*, buffer::OffsetBuffer, datatypes::*};
+    use datafusion::execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool,
+    };
+    use datafusion_hash_grouped_order::PartitionRange;
+
+    #[test]
+    fn compact_single_row_detaches_nested_views_preserves_group_start_and_accounts_memory()
+    -> Result<()> {
+        let (mut sv, mut bv) = (StringViewBuilder::new(), BinaryViewBuilder::new());
+        sv.append_value("compact-struct-key-29-bytes!!");
+        sv.append_value("X".repeat(1 << 20));
+        bv.append_value(b"tiny-binary-val-29-bytes!!!!!");
+        bv.append_value(vec![0xABu8; 256 * 1024]);
+        let (sv_a, bv_a) = (Arc::new(sv.finish()), Arc::new(bv.finish()));
+        let src_ptr = sv_a.data_buffers()[0].as_ptr();
+        let bv_ptr = bv_a.data_buffers()[0].as_ptr();
+        assert!(sv_a.get_array_memory_size() >= (1 << 20));
+        let off = OffsetBuffer::new(vec![0i32, 1, 2].into());
+        let af = |n, dt| Arc::new(Field::new(n, dt, false));
+        let sf = af("s", DataType::Utf8View);
+        let sv_r: ArrayRef = Arc::clone(&sv_a) as ArrayRef;
+        let st_f: Fields = vec![sf.clone()].into();
+        let st = Arc::new(StructArray::try_new(st_f, vec![sv_r.clone()], None)?);
+        let ls = Arc::new(ListArray::try_new(sf, off.clone(), sv_r.clone(), None)?);
+        let mf: Fields =
+            vec![af("k", DataType::Utf8View), af("v", DataType::BinaryView)].into();
+        let ent = StructArray::try_new(mf, vec![sv_r, bv_a as ArrayRef], None)?;
+        let ef = af("e", ent.data_type().clone());
+        let mp = Arc::new(MapArray::try_new(ef, off, ent, None, false)?);
+        let c: [(&str, ArrayRef); 3] = [("st", st), ("ls", ls), ("mp", mp)];
+        let batch = RecordBatch::try_from_iter(c)?;
+        let mk_p = |n| Arc::new(GreedyMemoryPool::new(n)) as Arc<dyn MemoryPool>;
+        let reg = |p: &Arc<dyn MemoryPool>, n| MemoryConsumer::new(n).register(p);
+        let (src_p, oom_p, pool) = (mk_p(16 << 20), mk_p(16), mk_p(64 * 1024));
+        let src_m = reg(&src_p, "src");
+        src_m.try_grow(batch.get_array_memory_size())?;
+        let kb = PartitionKeyBatch::new(batch.slice(0, 1), src_m);
+        let orig = OwnedPartitionKey::try_new(kb, 0)?;
+        let oom = orig.compact_single_row(&reg(&oom_p, "oom"));
+        assert!(matches!(oom, Err(DataFusionError::ResourcesExhausted(_))));
+        assert_eq!(oom_p.reserved(), 0);
+        let state_m = reg(&pool, "state");
+        let comp = orig.compact_single_row(&state_m)?;
+        assert!(orig.same_values(&comp)?);
+        drop((orig, sv_a));
+        assert_eq!(src_p.reserved(), 0);
+        let (c0, c1, c2) = (comp.column(0), comp.column(1), comp.column(2));
+        let st_v = c0.as_struct().column(0).as_string_view();
+        let ls_v = c1.as_list::<i32>().values().as_string_view();
+        let mp_a = c2.as_map();
+        let (mk_v, mv_v) = (mp_a.keys().as_string_view(), mp_a.values().as_binary_view());
+        let svp = |a: &StringViewArray| a.data_buffers()[0].as_ptr();
+        assert_eq!(st_v.value(0), "compact-struct-key-29-bytes!!");
+        assert!(st_v.get_array_memory_size() < 4096);
+        assert!(svp(st_v) != src_ptr && svp(ls_v) != src_ptr && svp(mk_v) != src_ptr);
+        assert_ne!(mv_v.data_buffers()[0].as_ptr(), bv_ptr);
+        assert!(pool.reserved() > 0 && pool.reserved() < 16384);
+        drop((c0, c1, c2, comp));
+        assert_eq!(pool.reserved(), 0);
+        let gm = reg(&pool, "g");
+        let r = PartitionRange {
+            start: 0,
+            end: 3,
+            is_complete: false,
+        };
+        let grp = GroupedRanges::admit(vec![r], 0, None, &gm, None)?;
+        let gcol: ArrayRef = Arc::new(Int64Array::from(vec![42]));
+        let gb = RecordBatch::try_from_iter([("k", gcol)])?;
+        let own = PartitionKeySchema::new(gb.schema(), reg(&pool, "s"));
+        let gkb = PartitionKeyBatch::new_with_schema(gb, gm, own, Some(grp), None);
+        let gk = OwnedPartitionKey::try_new(gkb, 0)?;
+        let gc = gk.compact_single_row(&state_m)?;
+        assert_eq!((gk.group_start(), gc.group_start()), (Some(0), Some(0)));
+        assert!(gk.same_values(&gc)?);
+        drop((gk, gc));
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
 }

@@ -39,6 +39,19 @@ pub(super) enum DirectScan {
     Disabled,
 }
 
+/// Per-row safe next-start floor tracking for static Lane scans (used on
+/// candidate failure, and under `SKIP PAST LAST ROW` after an early incumbent).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum LaneReplayFloorMode {
+    #[default]
+    Disabled,
+    MandatoryStartAnchor,
+    GreedyPrefix {
+        prefix_mask: u64,
+        prefix_intact: bool,
+    },
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -87,6 +100,8 @@ pub(crate) struct LaneScanState {
     pub(crate) active_len: usize,
     pub(crate) next_len: usize,
     pub(crate) incumbent: Option<AcceptingCandidate>,
+    replay_floor_mode: LaneReplayFloorMode,
+    replay_floor: Option<AbsoluteRow>,
 }
 
 #[derive(Clone, Copy)]
@@ -140,6 +155,8 @@ impl LaneScanState {
         self.active_len = 0;
         self.next_len = 0;
         self.incumbent = None;
+        self.replay_floor_mode = LaneReplayFloorMode::Disabled;
+        self.replay_floor = None;
     }
     pub(crate) const fn candidate_is_live(&self) -> bool {
         self.candidate_start.is_some()
@@ -280,6 +297,8 @@ impl LaneScanState {
             active_len: 0,
             next_len: 0,
             incumbent: None,
+            replay_floor_mode: LaneReplayFloorMode::Disabled,
+            replay_floor: None,
         })
     }
 
@@ -290,6 +309,8 @@ impl LaneScanState {
         self.next_len = 0;
         self.incumbent = None;
         self.incumbent_slot = self.lanes.len() - 1;
+        self.replay_floor_mode = LaneReplayFloorMode::Disabled;
+        self.replay_floor = None;
     }
 
     pub(crate) fn start_candidate(&mut self, match_start: AbsoluteRow) -> usize {
@@ -307,6 +328,43 @@ impl LaneScanState {
             .copy_from_slice(&self.program.initial_registers[..self.register_words]);
         self.navigation[..self.navigation_words].fill(0);
         self.payload_copy_work()
+    }
+
+    #[inline]
+    pub(crate) fn set_replay_floor_mode(&mut self, mode: LaneReplayFloorMode) {
+        self.replay_floor_mode = mode;
+    }
+
+    /// Record one consumed physical row `row` with its unmasked eligibility mask.
+    pub(crate) fn record_consumed_row_for_replay_floor(
+        &mut self,
+        row: AbsoluteRow,
+        row_eligible: u64,
+    ) -> Result<()> {
+        let advance = match &mut self.replay_floor_mode {
+            LaneReplayFloorMode::Disabled => false,
+            LaneReplayFloorMode::MandatoryStartAnchor => true,
+            LaneReplayFloorMode::GreedyPrefix {
+                prefix_mask,
+                prefix_intact,
+            } if *prefix_intact => {
+                *prefix_intact = row_eligible & *prefix_mask != 0;
+                true
+            }
+            LaneReplayFloorMode::GreedyPrefix { .. } => false,
+        };
+        if advance {
+            let next = row
+                .checked_add(PhysicalRowCount::new(1))
+                .ok_or_else(|| exhausted("lane replay floor exceeds u64"))?;
+            self.replay_floor = Some(self.replay_floor.map_or(next, |c| c.max(next)));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) const fn replay_floor(&self) -> Option<AbsoluteRow> {
+        self.replay_floor
     }
 
     pub(crate) const fn candidate_start(&self) -> Option<AbsoluteRow> {

@@ -817,13 +817,15 @@ pub(crate) fn plan_match_recognize_extension(
     let mut binder =
         PhysicalMatchBinder::new(planner, session_state, planning_ctx, &mr_config);
     let bound = binder.bind(mr, physical_inputs)?;
+    let raw_float_groups = mr.bound_source().is_none()
+        && mr.program().has_float_partition_keys(mr.input().schema())?;
     let policy = PlannedRuntimePolicy::new(
         &bound,
         mr_config.limits.pattern_compile_limits(),
         mr_config.diagnostics.disable_compact_paths,
+        mr_config.diagnostics.disable_replay_free_advance,
+        raw_float_groups,
     );
-    let raw_float_groups = mr.bound_source().is_none()
-        && mr.program().has_float_partition_keys(mr.input().schema())?;
     let halo_bound = bound.clone();
     let pattern_exec = MatchRecognizePatternExec::new(bound, policy)
         .with_raw_float_groups(raw_float_groups);

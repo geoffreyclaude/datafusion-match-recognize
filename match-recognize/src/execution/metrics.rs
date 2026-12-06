@@ -106,6 +106,14 @@ pub struct PatternMetrics {
     pub static_absence_pruned_partitions: Count,
     pub input_batches: Count,
     pub input_rows: Count,
+    /// Physical heads that replayed already-read rows from history (including EOF passes).
+    pub replay_batches: Count,
+    /// Already-read overlap rows (`origin - start`) re-prepared from history,
+    /// excluding fresh input rows (`end - origin`) and including EOF passes.
+    pub replay_prepared_rows: Count,
+    /// Replay-floor advances past the default `candidate_start + 1`
+    /// or post-accept `end_row + 1` cursor.
+    pub replay_floor_advances: Count,
     pub matches_emitted: Count,
     pub output_materializations: Count,
     pub output_compact_matches: Count,
@@ -185,6 +193,9 @@ impl PatternMetrics {
             static_absence_pruned_partitions: count("static_absence_pruned_partitions"),
             input_batches: count("input_batches"),
             input_rows: count("input_rows"),
+            replay_batches: count("replay_batches"),
+            replay_prepared_rows: count("replay_prepared_rows"),
+            replay_floor_advances: count("replay_floor_advances"),
             matches_emitted: count("matches_emitted"),
             output_materializations: count("output.materializations"),
             output_compact_matches: count("output.compact_matches"),

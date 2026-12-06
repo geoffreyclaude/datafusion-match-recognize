@@ -43,6 +43,7 @@ pub(crate) struct CompactMatchPreparation {
     emitted_rows: usize,
     run_index: usize,
     word_offset: u64,
+    zero_history: bool,
     phase: Phase,
 }
 
@@ -133,8 +134,9 @@ impl MatchAccumulator {
         emission: &MatchEmissionContext<'_>,
         completed: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<CompactMatchPreparation> {
+        let zero_history = self.supports_zero_history_count_output();
         let (match_number, physical_steps) =
-            self.validate_compact_emission(match_id, selected, emission)?;
+            self.validate_compact_emission(match_id, selected, emission, zero_history)?;
         let (phase, output_rows) = match &mut self.finalizer {
             OutputFinalizerRuntime::DirectCounts {
                 summaries,
@@ -206,6 +208,7 @@ impl MatchAccumulator {
             emitted_rows: 0,
             run_index: 0,
             word_offset: 0,
+            zero_history,
             phase,
         })
     }
@@ -215,6 +218,7 @@ impl MatchAccumulator {
         match_id: u64,
         selected: &CompactSelection<'_>,
         emission: &MatchEmissionContext<'_>,
+        allow_pruned_start: bool,
     ) -> Result<(i64, usize)> {
         let readable = self.compact_extent(
             &emission.partition,
@@ -222,7 +226,12 @@ impl MatchAccumulator {
             emission.batches.num_rows(),
             emission.history,
         )?;
-        self.validate_bound_winner(match_id, selected, readable)
+        self.validate_bound_winner(
+            match_id,
+            selected,
+            readable,
+            allow_pruned_start.then_some(emission.partition.start),
+        )
     }
 
     fn compact_extent(
@@ -268,10 +277,14 @@ impl MatchAccumulator {
         match_id: u64,
         selected: &CompactSelection<'_>,
         readable: (usize, usize),
+        allow_pruned_start_min_partition: Option<usize>,
     ) -> Result<(i64, usize)> {
-        let validated = self
-            .encoder
-            .validate_compact_match(match_id, selected, readable)?;
+        let validated = self.encoder.validate_compact_match(
+            match_id,
+            selected,
+            readable,
+            allow_pruned_start_min_partition,
+        )?;
         checked_match_count_successor(self.matches_emitted)?;
         #[cfg(test)]
         self.fail_match_preparation_before_mutation()?;
@@ -423,12 +436,17 @@ impl MatchAccumulator {
                 false
             }
         };
+        let zero_history = self.supports_zero_history_count_output();
         let batch = bind(self)?;
-        if selected.start.as_u64() < batch.readable.0 as u64 {
+        if !zero_history && selected.start.as_u64() < batch.readable.0 as u64 {
             return Ok(false);
         }
-        let (number, rows) =
-            self.validate_bound_winner(match_id, selected, batch.readable)?;
+        let (number, rows) = self.validate_bound_winner(
+            match_id,
+            selected,
+            batch.readable,
+            zero_history.then_some(batch.partition_start),
+        )?;
         #[cfg(test)]
         self.check_publication_cancellation()?;
         let floor = absolute_row_to_usize(selected.start, "compact source floor")?;
@@ -470,34 +488,44 @@ impl MatchAccumulator {
                     fill_summary_facts(selected, summaries, scratch, &mut || Ok(()))?;
                     4 + 2 * summaries.len()
                 };
-                let mut min_floor = floor;
-                let partition = batch.partition_start..batch.partition_end;
-                finalize_direct_edge_coords(
-                    summaries,
-                    scratch,
-                    *needs_edge_finalization,
-                    &partition,
-                    &mut min_floor,
-                )?;
-                if min_floor < batch.readable.0 {
-                    // Shifted PREV coordinate reaches into evicted history before
-                    // BatchCollection's origin; hand off to resumable compact output.
-                    if *has_reductions {
-                        self.output.reset_reductions();
+                let row_and_floor = if zero_history {
+                    self.output.reserve_rows(1, "zero-history output")?;
+                    None
+                } else {
+                    let mut min_floor = floor;
+                    let partition = batch.partition_start..batch.partition_end;
+                    finalize_direct_edge_coords(
+                        summaries,
+                        scratch,
+                        *needs_edge_finalization,
+                        &partition,
+                        &mut min_floor,
+                    )?;
+                    if min_floor < batch.readable.0 {
+                        // Shifted PREV coordinate reaches into evicted history before
+                        // BatchCollection's origin; hand off to resumable compact output.
+                        if *has_reductions {
+                            self.output.reset_reductions();
+                        }
+                        scratch.fill(0);
+                        record_work(work_units)?;
+                        return Ok(false);
                     }
-                    scratch.fill(0);
-                    record_work(work_units)?;
-                    return Ok(false);
-                }
-                let row = self
-                    .encoder
-                    .compact_summary_representative(selected, number, false)?;
-                self.output.reserve_row(row)?;
+                    let row = self
+                        .encoder
+                        .compact_summary_representative(selected, number, false)?;
+                    self.output.reserve_row(row)?;
+                    Some((row, min_floor))
+                };
                 self.output.reserve_summary(scratch.len())?;
                 record_work(work_units)?;
-                self.output.begin_reserved_row(row);
+                if let Some((row, min_floor)) = row_and_floor {
+                    self.output.begin_reserved_row(row);
+                    self.output.retain_source_floor(min_floor);
+                } else {
+                    self.output.begin_reserved_row_without_history(number);
+                }
                 self.output.append_summary(scratch, &mut |_| Ok(()))?;
-                self.output.retain_source_floor(min_floor);
                 Ok(true)
             })();
             match result {
@@ -649,26 +677,27 @@ impl MatchAccumulator {
                 emission.pending_output,
                 completed,
             )?;
-            if matches!(self.finalizer, OutputFinalizerRuntime::DirectCounts { .. }) {
-                // Summary passthrough gathers its ordinary first selected row.
-                // Row output gathers the complete span below.
-                let row = self.encoder.compact_summary_representative(
-                    selected,
-                    progress.match_number,
-                    self.output.needs_compact_classifier(),
-                )?;
-                if let OutputFinalizerRuntime::DirectCounts { scratch, .. } =
-                    &self.finalizer
-                {
-                    self.output.reserve_summary(scratch.len())?;
-                }
-                self.output.reserve_row(row)?;
-                self.output.begin_reserved_row(row);
+            if let OutputFinalizerRuntime::DirectCounts { scratch, .. } = &self.finalizer
+            {
                 let mut work = CoarseWorkBatch::new(completed);
-                self.output.append_classifier_fields(
-                    row.classifier_symbol().map(|symbol| symbol.to_index()),
-                    &mut work,
-                )?;
+                self.output.reserve_summary(scratch.len())?;
+                if progress.zero_history {
+                    self.output.reserve_rows(1, "zero-history output")?;
+                    self.output
+                        .begin_reserved_row_without_history(progress.match_number);
+                } else {
+                    let row = self.encoder.compact_summary_representative(
+                        selected,
+                        progress.match_number,
+                        self.output.needs_compact_classifier(),
+                    )?;
+                    self.output.reserve_row(row)?;
+                    self.output.begin_reserved_row(row);
+                    self.output.append_classifier_fields(
+                        row.classifier_symbol().map(|symbol| symbol.to_index()),
+                        &mut work,
+                    )?;
+                }
                 work.complete_one()?;
                 work.finish()?;
                 progress.emitted_rows = 1;

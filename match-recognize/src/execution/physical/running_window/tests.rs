@@ -14,7 +14,10 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 use super::*;
-use datafusion::arrow::array::{BinaryViewArray, StringArray, StringViewArray};
+use datafusion::arrow::array::{
+    AsArray, BinaryViewArray, FixedSizeListArray, LargeListArray, ListArray, MapArray,
+    StringArray, StringViewArray, StructArray,
+};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::datatypes::Field;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};

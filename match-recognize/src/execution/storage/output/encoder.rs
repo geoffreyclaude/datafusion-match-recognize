@@ -560,11 +560,17 @@ impl MatchRowsEncoder {
 
     /// Check the scanner's selected span against the independent partition and
     /// retained-input bounds before writing any output.
+    ///
+    /// When `allow_pruned_start_min_partition` is `Some(partition_start)` (zero-history
+    /// `ONE ROW PER MATCH` count/match-number output), `selected.start` may precede
+    /// `readable_start` provided it remains within `[partition_start, ..)` and
+    /// `selected.end < readable_end`.
     pub(in crate::execution::storage) fn validate_compact_match(
         &self,
         match_id: u64,
         selected: &CompactSelection<'_>,
         (readable_start, readable_end): (usize, usize),
+        allow_pruned_start_min_partition: Option<usize>,
     ) -> Result<(i64, usize)> {
         let first = absolute_row_to_usize(selected.start, "compact match start")?;
         let last = absolute_row_to_usize(selected.end, "compact match end")?;
@@ -573,7 +579,8 @@ impl MatchRowsEncoder {
                 "MATCH_RECOGNIZE compact path length exceeds usize".into(),
             )
         })?;
-        if steps == 0 || first < readable_start || last >= readable_end {
+        let min_first = allow_pruned_start_min_partition.unwrap_or(readable_start);
+        if steps == 0 || first < min_first || last >= readable_end {
             return internal_err!(
                 "MATCH_RECOGNIZE compact selected path has invalid physical bounds"
             );

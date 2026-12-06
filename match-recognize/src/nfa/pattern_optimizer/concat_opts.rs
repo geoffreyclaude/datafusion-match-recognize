@@ -31,7 +31,7 @@
 
 use std::collections::HashSet;
 
-use crate::core::{NormalizedPattern, Pattern, RepetitionQuantifier};
+use crate::core::{NormalizedPattern, Pattern, RepetitionQuantifier, Symbol};
 
 use crate::nfa::pattern_optimizer::optimizer::PatternOptimizer;
 use crate::nfa::pattern_optimizer::types::RowsConsumed;
@@ -178,7 +178,9 @@ impl<'a> PatternOptimizer<'a> {
         let mut seen = HashSet::new();
         suffix.retain(|symbol| seen.insert(symbol.to_ascii_lowercase()));
         let mut parts = Vec::with_capacity(pats.len());
+        let mut right_user_possessive = false;
         for (index, pat) in pats.iter().enumerate().rev() {
+            let input_possessive = contains_possessive(pat);
             let child_rows_before = if first_required.is_some_and(|first| index > first)
                 || (!rows_before.could_be_zero()
                     && first_possible.is_none_or(|first| index <= first))
@@ -206,7 +208,14 @@ impl<'a> PatternOptimizer<'a> {
                     {
                         *quant = promoted;
                     }
+                    if !input_possessive
+                        && !right_user_possessive
+                        && let Some(right) = parts.last_mut()
+                    {
+                        self.simplify_implied_adjacent_repetition(&part, right);
+                    }
                     parts.push(part);
+                    right_user_possessive = input_possessive;
                 }
             }
 
@@ -226,5 +235,76 @@ impl<'a> PatternOptimizer<'a> {
         }
         parts.reverse();
         Some(parts)
+    }
+
+    /// Simplify adjacent implied repetitions under static predicates
+    /// (`normalized_implies_pairs`): `P{m,} Q{n, k}` with greedy unbounded `P`,
+    /// non-user-possessive `Q` (`n >= 1`), and `Q => P` reduces to `P{m,} Q{n}`
+    /// (`P{m,} Q` when `n == 1`), because assigning any excess leading `Q` rows
+    /// to `P` strictly outranks leaving them in `Q`.
+    fn simplify_implied_adjacent_repetition(&self, left: &Pattern, right: &mut Pattern) {
+        if self.normalized_implies_pairs.is_none() {
+            return;
+        }
+        fn named(pat: &Pattern) -> Option<&str> {
+            match pat {
+                Pattern::Symbol(Symbol::Named(n))
+                | Pattern::Exclude(Symbol::Named(n)) => Some(n.as_str()),
+                _ => None,
+            }
+        }
+        let (
+            Pattern::Repetition(
+                p_inner,
+                RepetitionQuantifier::ZeroOrMore
+                | RepetitionQuantifier::OneOrMore
+                | RepetitionQuantifier::AtLeast(_),
+            ),
+            Pattern::Repetition(q_inner, q_quant),
+        ) = (left, &*right)
+        else {
+            return;
+        };
+        // `try_promote_repetition` never promotes bounded ranges, so `RangePossessive`
+        // is always user-written and excluded here as well as by `contains_possessive`.
+        let q_min = match *q_quant {
+            RepetitionQuantifier::OneOrMore
+            | RepetitionQuantifier::OneOrMoreReluctant
+            | RepetitionQuantifier::OneOrMorePossessive => 1,
+            RepetitionQuantifier::AtLeast(n)
+            | RepetitionQuantifier::AtLeastReluctant(n)
+            | RepetitionQuantifier::AtLeastPossessive(n)
+                if n >= 1 =>
+            {
+                n
+            }
+            RepetitionQuantifier::Range(n, k)
+            | RepetitionQuantifier::RangeReluctant(n, k)
+                if n >= 1 && k > n =>
+            {
+                n
+            }
+            _ => return,
+        };
+        if let (Some(p_name), Some(q_name)) = (named(p_inner), named(q_inner))
+            && self.symbol_implies(q_name, p_name)
+        {
+            *right = if q_min == 1 {
+                q_inner.as_ref().clone()
+            } else {
+                Pattern::Repetition(q_inner.clone(), RepetitionQuantifier::Exactly(q_min))
+            };
+        }
+    }
+}
+
+fn contains_possessive(pat: &Pattern) -> bool {
+    match pat {
+        Pattern::Repetition(inner, q) => q.is_possessive() || contains_possessive(inner),
+        Pattern::Group(inner) => contains_possessive(inner),
+        Pattern::Concat(ps) | Pattern::Alternation(ps) => {
+            ps.iter().any(contains_possessive)
+        }
+        Pattern::Symbol(_) | Pattern::Exclude(_) | Pattern::Permute(_) => false,
     }
 }

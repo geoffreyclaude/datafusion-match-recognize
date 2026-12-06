@@ -139,14 +139,14 @@ EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
 02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
-03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[^ COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
+03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM $] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
 05)--------SubqueryAlias: readings
 06)----------Projection: column1 AS seq, column2 AS temperature
 07)------------Values: (Int64(1), Int64(18)), (Int64(2), Int64(19)), (Int64(3), Int64(22)), (Int64(4), Int64(17)), (Int64(5), Int64(18))...
 physical_plan
 01)ProjectionExec: expr=[seq@0 as seq, __mr_match_number@2 as mn, __mr_classifier@1 as role]
-02)--MatchRecognizePatternExec: pattern=[^ COLD++ WARM], lane_scan=[generic:graph], defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[seq], metadata=[__mr_classifier,__mr_match_number]}
+02)--MatchRecognizePatternExec: pattern=[COLD++ WARM $], lane_scan=[generic:graph], defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[seq], metadata=[__mr_classifier,__mr_match_number]}
 03)----ProjectionExec: expr=[column1@0 as seq, column2@1 as column2]
 04)------SortExec: expr=[column1@0 ASC NULLS LAST], preserve_partitioning=[false]
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]

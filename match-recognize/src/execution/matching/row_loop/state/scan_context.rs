@@ -298,9 +298,46 @@ impl ScanContext {
             )
     }
 
-    /// Refresh the stored boundaries after the row loop reaches an external
-    /// resume point. No caller reconstructs these coordinates on the next head.
-    pub(crate) fn checkpoint_continuation(&mut self) -> Result<()> {
+    fn build_frontiers(
+        &self,
+        partition_start: AbsoluteRow,
+        candidate_start: AbsoluteRow,
+        next_unread: AbsoluteRow,
+        required_lookbehind: PhysicalRowCount,
+        replay_free_pruning: bool,
+    ) -> Result<ScanFrontiers> {
+        let lane = self.lane_scan.as_ref().filter(|l| l.candidate_is_live());
+        let replay_floor = lane.and_then(LaneScanState::replay_floor);
+        let retention_floor_abs = match (lane, replay_floor) {
+            (Some(lane), Some(floor))
+                if replay_free_pruning && lane.program.exact_capacity =>
+            {
+                Some(lane.incumbent().map_or(floor, |inc| {
+                    floor.max(
+                        inc.end_row
+                            .checked_add(PhysicalRowCount::new(1))
+                            .unwrap_or(floor),
+                    )
+                }))
+            }
+            _ => None,
+        };
+        ScanFrontiers::try_new_with_replay_floor(
+            partition_start,
+            candidate_start,
+            next_unread,
+            replay_floor.unwrap_or(candidate_start),
+            retention_floor_abs,
+            required_lookbehind,
+        )
+    }
+
+    /// Refresh stored boundaries and return whether either the replay start or
+    /// physical retention floor advanced past its previous checkpoint.
+    pub(crate) fn checkpoint_continuation(
+        &mut self,
+        replay_free_pruning: bool,
+    ) -> Result<bool> {
         let Some(continuation) = self.continuation.as_ref() else {
             return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot checkpoint an idle candidate"
@@ -310,24 +347,25 @@ impl ScanContext {
             self.partition.absolute_partition_start,
             "partition start",
         )?;
-        let candidate_start = continuation.frontiers().candidate_start_abs();
-        let provider_origin = continuation.bound_provider().start();
-        let next_unread =
-            absolute_provider_row(provider_origin, self.scan_state.current_row)?;
-        let required_lookbehind = continuation.required_lookbehind();
-        // A live candidate retains its own input and output representative.
-        // An end anchor cannot reintroduce the partition prefix after an earlier
-        // failed candidate has released it.
-        let frontiers = ScanFrontiers::try_new(
-            partition_start,
-            candidate_start,
-            next_unread,
-            required_lookbehind,
+        let prev = continuation.frontiers();
+        let next_unread = absolute_provider_row(
+            continuation.bound_provider().start(),
+            self.scan_state.current_row,
         )?;
+        let frontiers = self.build_frontiers(
+            partition_start,
+            prev.candidate_start_abs(),
+            next_unread,
+            continuation.required_lookbehind(),
+            replay_free_pruning,
+        )?;
+        let advanced = frontiers.replay_start_abs() > prev.replay_start_abs()
+            || frontiers.min_retained_input_abs() > prev.min_retained_input_abs();
         self.continuation
             .as_mut()
             .expect("continuation was validated before checkpoint")
-            .checkpoint(frontiers)
+            .checkpoint(frontiers)?;
+        Ok(advanced)
     }
 
     /// Returns true if there are any active NFA states in the current tier.
@@ -485,7 +523,9 @@ impl ScanContext {
             .and_then(|continuation| continuation.partition_key_arc_for_validation())
     }
 
-    /// Bind a fresh candidate scan to the current logical partition.
+    /// Bind a fresh candidate scan to the current logical partition, returning
+    /// whether the replay-start or retention frontier advanced beyond the
+    /// unpruned default.
     pub(crate) fn begin_continuation(
         &mut self,
         candidate_start: AbsoluteRow,
@@ -493,7 +533,8 @@ impl ScanContext {
         provider_end: AbsoluteRow,
         max_prev_offset: usize,
         has_virtual_end: bool,
-    ) -> Result<()> {
+        replay_free_pruning: bool,
+    ) -> Result<bool> {
         let partition_start = absolute_row_from_usize(
             self.partition.absolute_partition_start,
             "partition start",
@@ -504,15 +545,18 @@ impl ScanContext {
         } else {
             candidate_start
         };
-        // A live candidate retains its own input and output representative.
-        // An end anchor cannot reintroduce the partition prefix after an earlier
-        // failed candidate has released it.
-        let frontiers = ScanFrontiers::try_new(
+        let frontiers = self.build_frontiers(
             partition_start,
             candidate_start,
             next_unread,
             required_lookbehind,
+            replay_free_pruning,
         )?;
+        let default_retained =
+            lookbehind_floor(candidate_start, required_lookbehind, partition_start);
+        let advanced = frontiers.replay_start_abs().as_u64()
+            > candidate_start.as_u64().saturating_add(1)
+            || frontiers.min_retained_input_abs() > default_retained;
         let owner_id = self.required_partition_identity("candidate continuation")?;
         let partition_key = self.partition.logical()?.key.clone();
         let provider = Self::provider_extent(provider_origin, provider_end)?;
@@ -531,7 +575,7 @@ impl ScanContext {
             provider,
             has_virtual_end,
         )?);
-        Ok(())
+        Ok(advanced)
     }
 
     pub(crate) fn lane_continuation_is_live(&self) -> bool {
@@ -554,7 +598,8 @@ impl ScanContext {
         provider_end: AbsoluteRow,
         max_prev_offset: usize,
         has_virtual_end: bool,
-    ) -> Result<()> {
+        replay_free_pruning: bool,
+    ) -> Result<bool> {
         let candidate_start = self
             .lane_scan
             .as_ref()
@@ -571,6 +616,7 @@ impl ScanContext {
             provider_end,
             max_prev_offset,
             has_virtual_end,
+            replay_free_pruning,
         )
     }
 

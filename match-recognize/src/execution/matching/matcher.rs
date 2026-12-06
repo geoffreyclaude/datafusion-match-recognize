@@ -54,6 +54,8 @@ pub(crate) struct MatcherConfiguration {
     /// Physical construction has already applied data-independent normalization.
     pub runtime_absent_symbol_pruning_disabled: bool,
     pub compact_paths_disabled: bool,
+    pub replay_free_advance_disabled: bool,
+    pub replay_free_pruning: bool,
     pub cancellation_poll_interval: usize,
     pub execution_deadline_millis: usize,
     pub single_row_array_cache_max_entries: usize,
@@ -93,6 +95,8 @@ pub(crate) struct MatcherProgram {
         Option<Arc<crate::execution::classification::MatchAwareClassification>>,
     pub(crate) packed_anchors: Option<Arc<PackedAnchors>>,
     can_skip_candidate_evaluation: bool,
+    is_purely_static_skippable: bool,
+    is_mandatory_start_anchor_prunable: bool,
     history_factory: Option<Arc<DeferredEvaluatorFactory>>,
     pub(super) prepared: Arc<PreparedMatcherProgram>,
     base_variant: Arc<ExecutablePatternVariant>,
@@ -199,6 +203,9 @@ impl MatcherProgram {
                 executable.packed_anchors.clone()
             },
             can_skip_candidate_evaluation: executable.can_skip_candidate_evaluation,
+            is_purely_static_skippable: executable.is_purely_static_skippable(),
+            is_mandatory_start_anchor_prunable: executable
+                .is_mandatory_start_anchor_prunable(),
             history_factory: executable.deferred_evaluator_factory.clone(),
             prepared: Arc::clone(&executable.prepared),
             base_variant,
@@ -333,6 +340,16 @@ impl MatcherProgram {
     #[inline]
     pub(crate) const fn can_skip_candidate_evaluation(&self) -> bool {
         self.can_skip_candidate_evaluation
+    }
+
+    #[inline]
+    pub(crate) const fn is_purely_static_skippable(&self) -> bool {
+        self.is_purely_static_skippable
+    }
+
+    #[inline]
+    pub(crate) const fn is_mandatory_start_anchor_prunable(&self) -> bool {
+        self.is_mandatory_start_anchor_prunable
     }
 
     #[inline]
@@ -480,6 +497,10 @@ impl PatternMatcher {
                 .diagnostics
                 .disable_pattern_optimizer,
             compact_paths_disabled: match_config.diagnostics.disable_compact_paths,
+            replay_free_advance_disabled: match_config
+                .diagnostics
+                .disable_replay_free_advance,
+            replay_free_pruning: false,
             cancellation_poll_interval: match_config.limits.cancellation_poll_interval,
             execution_deadline_millis: match_config.limits.execution_deadline_millis,
             single_row_array_cache_max_entries: match_config
@@ -533,6 +554,11 @@ impl PatternMatcher {
         execution_partition_id: ExecutionPartitionId,
     ) -> Self {
         self.execution_partition_id = execution_partition_id;
+        self
+    }
+
+    pub(crate) fn with_replay_free_pruning(mut self, enabled: bool) -> Self {
+        self.program.config.replay_free_pruning = enabled;
         self
     }
 

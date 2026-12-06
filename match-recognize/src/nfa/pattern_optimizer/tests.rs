@@ -1463,3 +1463,50 @@ fn alternation_reducing_to_epsilon_simplifies_outer_repetitions_and_alternations
         NormalizedPattern::Epsilon
     );
 }
+
+#[test]
+fn implied_adjacent_repetition_simplifies_and_preserves_user_possessive() {
+    use RepetitionQuantifier::{
+        AtLeast, Exactly, OneOrMore, OneOrMorePossessive, Range, RangePossessive,
+    };
+    let (e, z) = (HashMap::new(), status_map(&[], &["Z"]));
+    let ba = [("B".into(), "A".into()), ("C".into(), "A".into())];
+    let bc = [("B".into(), "C".into())];
+    let ch = [("B".into(), "A".into()), ("C".into(), "B".into())];
+    let chk = |p: Pattern, st, imp: &[(String, String)], dj: &[(String, String)], x| {
+        let mut o = PatternOptimizer::new(st).with_allow_pruning(!st.is_empty());
+        if !imp.is_empty() {
+            o = o.with_implies_symbols(imp);
+        }
+        if !dj.is_empty() {
+            o = o.with_disjoint_symbols(dj);
+        }
+        assert_eq!(o.optimize(&p), NormalizedPattern::Ast(x), "{p:?}");
+    };
+    let s = |a, b, c| concat(vec![a, b, c]);
+    let g = |p| Pattern::Group(Box::new(p));
+    let (ap, bp) = (rep_sym("A", OneOrMore), rep_sym("B", OneOrMore));
+    let bpos = rep_sym("B", OneOrMorePossessive);
+    let brp = rep_sym("B", RangePossessive(1, 3));
+    let abc = s(ap.clone(), bp.clone(), sym("C"));
+    let opt = s(ap.clone(), sym("B"), sym("C"));
+    let pos = s(ap.clone(), bpos.clone(), sym("C"));
+    let a2 = rep_sym("A", AtLeast(2));
+    let bnd = s(rep_sym("A", Range(1, 3)), bp.clone(), sym("C"));
+    let alt_z = Pattern::Alternation(vec![bpos.clone(), sym("Z")]);
+    let (r_p, r_e) = (rep_sym("B", Range(2, 5)), rep_sym("B", Exactly(2)));
+    let gp = s(ap.clone(), g(bpos), sym("C"));
+    let grp = s(ap.clone(), g(brp.clone()), sym("C"));
+    let r_case = s(a2.clone(), r_p, sym("C"));
+    let r_exp = s(a2, r_e, sym("C"));
+    chk(abc.clone(), &e, &ba, &[], opt.clone());
+    chk(abc.clone(), &e, &ba, &bc, opt.clone());
+    chk(r_case, &e, &ba, &[], r_exp);
+    chk(pos.clone(), &e, &ba, &[], pos.clone());
+    chk(gp, &e, &ba, &[], pos.clone());
+    chk(grp, &e, &ba, &[], s(ap.clone(), brp, sym("C")));
+    chk(s(ap.clone(), alt_z, sym("C")), &z, &ba, &[], pos);
+    chk(abc.clone(), &e, &[], &[], abc);
+    chk(bnd.clone(), &e, &ba, &[], bnd);
+    chk(s(ap, bp, rep_sym("C", OneOrMore)), &e, &ch, &[], opt);
+}

@@ -359,6 +359,9 @@ nested_extension_options! {
         /// static extraction prechecks. Match-independent Window inputs are
         /// still planned and rebased normally.
         pub disable_static_extraction: bool, default = false
+        /// Disable online replay-free floor advancement and streaming input
+        /// pruning, retaining the full candidate prefix until match resolution.
+        pub disable_replay_free_advance: bool, default = false
     }
 }
 
@@ -433,9 +436,10 @@ mod tests {
             (
                 config.diagnostics.disable_managed_aggregates,
                 config.diagnostics.disable_register_aggregate_backend,
-                config.diagnostics.disable_static_extraction
+                config.diagnostics.disable_static_extraction,
+                config.diagnostics.disable_replay_free_advance
             ),
-            (false, false, false)
+            (false, false, false, false)
         );
     }
 
@@ -453,6 +457,7 @@ mod tests {
             "diagnostics.disable_managed_aggregates",
             "diagnostics.disable_register_aggregate_backend",
             "diagnostics.disable_static_extraction",
+            "diagnostics.disable_replay_free_advance",
         ] {
             assert!(entries.iter().any(|entry| entry.key == key), "{key}");
         }
@@ -480,6 +485,7 @@ mod tests {
         source.diagnostics.disable_managed_aggregates = true;
         source.diagnostics.disable_register_aggregate_backend = true;
         source.diagnostics.disable_static_extraction = true;
+        source.diagnostics.disable_replay_free_advance = true;
 
         let mut via_extension = MatchRecognizeConfig::default();
         let mut via_options = ConfigOptions::default();
@@ -537,27 +543,31 @@ mod tests {
         for (leaf, expected) in [
             (
                 "disable_pattern_optimizer",
-                (true, false, false, false, false, false),
+                (true, false, false, false, false, false, false),
             ),
             (
                 "disable_statistics_absence_pruning",
-                (false, true, false, false, false, false),
+                (false, true, false, false, false, false, false),
             ),
             (
                 "disable_parallel_no_partition",
-                (false, false, true, false, false, false),
+                (false, false, true, false, false, false, false),
             ),
             (
                 "disable_managed_aggregates",
-                (false, false, false, true, false, false),
+                (false, false, false, true, false, false, false),
             ),
             (
                 "disable_register_aggregate_backend",
-                (false, false, false, false, true, false),
+                (false, false, false, false, true, false, false),
             ),
             (
                 "disable_static_extraction",
-                (false, false, false, false, false, true),
+                (false, false, false, false, false, true, false),
+            ),
+            (
+                "disable_replay_free_advance",
+                (false, false, false, false, false, false, true),
             ),
         ] {
             let mut options = ConfigOptions::default();
@@ -574,6 +584,7 @@ mod tests {
                     config.diagnostics.disable_managed_aggregates,
                     config.diagnostics.disable_register_aggregate_backend,
                     config.diagnostics.disable_static_extraction,
+                    config.diagnostics.disable_replay_free_advance,
                 ),
                 expected,
                 "{leaf}"

@@ -66,6 +66,7 @@ enum SelectedEncodingInput {
     Path(ExpandedMatchPreparation),
     Compact {
         start: AbsoluteRow,
+        zero_history: bool,
         progress: CompactMatchPreparation,
     },
 }
@@ -119,7 +120,18 @@ impl SelectedOutputTransaction {
     pub(crate) fn retained_input_row(&self, lookbehind: usize) -> Result<usize> {
         let start = match &self.phase {
             SelectedOutputPhase::Fill(fill) => fill.start,
-            SelectedOutputPhase::Encode(encoding) => encoding.input.start(),
+            SelectedOutputPhase::Encode(encoding) => match &encoding.input {
+                SelectedEncodingInput::Compact {
+                    zero_history: true, ..
+                } => {
+                    return Ok(encoding
+                        .cursor
+                        .row_idx
+                        .saturating_sub(lookbehind)
+                        .max(self.scope.partition.start));
+                }
+                other => other.start(),
+            },
         };
         let start = absolute_row_to_usize(start, "selected output retention floor")?;
         Ok(start
@@ -134,6 +146,30 @@ impl MatchAwareCandidates<'_, '_> {
             .scan_state
             .governor
             .take_yield_if_due(self.yield_policy)
+    }
+
+    /// Advance the post-accept cursor to the live Lane's safe next-start floor
+    /// under `SKIP PAST LAST ROW` before `discard_candidate_scan` clears it.
+    fn clamp_post_accept_cursor(
+        &self,
+        mut cursor: NextMatchCursor,
+    ) -> Result<NextMatchCursor> {
+        if matches!(
+            self.matcher.program.after_match_skip(),
+            ResolvedAfterMatchSkip::PastLastRow
+        ) && let Some(floor) = self
+            .scan_ctx
+            .lane_scan_state()
+            .filter(|lane| lane.candidate_is_live())
+            .and_then(lane_scan::LaneScanState::replay_floor)
+        {
+            let floor = absolute_row_to_usize(floor, "post-accept replay floor")?;
+            if floor > cursor.row_idx {
+                self.metrics.replay_floor_advances.add(1);
+                cursor.row_idx = floor;
+            }
+        }
+        Ok(cursor)
     }
 
     pub(super) fn emit_selected_output(
@@ -165,14 +201,17 @@ impl MatchAwareCandidates<'_, '_> {
             if lane.incumbent() != Some(candidate) {
                 return internal_err!("MATCH_RECOGNIZE selected Lane incumbent changed");
             }
+            let zero_history = self.replay_free_pruning_active()
+                && self.out.supports_zero_history_count_output();
             if !self.matcher.program.config().compact_paths_disabled
                 && self.out.supports_compact_selected()
-                && lane
-                    .incumbent_view()
-                    .expect("checked incumbent")
-                    .history
-                    .len()
-                    <= LaneSelectedRuns::MAX_ATOMIC_RUNS
+                && (zero_history
+                    || lane
+                        .incumbent_view()
+                        .expect("checked incumbent")
+                        .history
+                        .len()
+                        <= LaneSelectedRuns::MAX_ATOMIC_RUNS)
                 && lane
                     .selected_runs()?
                     .can_skip_atomically(self.matcher.program.after_match_skip())?
@@ -180,6 +219,7 @@ impl MatchAwareCandidates<'_, '_> {
                 return self.prepare_compact_selected_output(
                     bm.match_start_row,
                     candidate.end_row,
+                    zero_history,
                 );
             }
             let (_, steps) = lane.incumbent_path().ok_or_else(|| {
@@ -299,6 +339,7 @@ impl MatchAwareCandidates<'_, '_> {
         &mut self,
         start: AbsoluteRow,
         end: AbsoluteRow,
+        zero_history: bool,
     ) -> Result<Option<NextMatchCursor>> {
         if self.scan_ctx.selected_output.is_some() {
             return internal_err!("MATCH_RECOGNIZE cannot replace selected output");
@@ -326,11 +367,14 @@ impl MatchAwareCandidates<'_, '_> {
         } else {
             None
         };
-        let cursor = skip.plan_selected_cursor(start, end, false, target)?;
+        let cursor = self.clamp_post_accept_cursor(
+            skip.plan_selected_cursor(start, end, false, target)?,
+        )?;
         // History retirement can yield or fail. Only a local winner with
         // infallible cleanup can publish directly into the current batch.
         if self.scan_ctx.candidate_history.is_none()
-            && start.as_u64() >= self.scan_ctx.partition.global_row_offset as u64
+            && (zero_history
+                || start.as_u64() >= self.scan_ctx.partition.global_row_offset as u64)
             && self.out.can_append_direct_winner()
         {
             let match_id = self.scan_ctx.partition.next_match_number;
@@ -400,7 +444,11 @@ impl MatchAwareCandidates<'_, '_> {
             },
         )?;
         let encoding = SelectedEncoding {
-            input: SelectedEncodingInput::Compact { start, progress },
+            input: SelectedEncodingInput::Compact {
+                start,
+                zero_history,
+                progress,
+            },
             prepared: None,
             cursor,
             next_match_number,
@@ -497,7 +545,11 @@ impl MatchAwareCandidates<'_, '_> {
                 let (path, target) = fill.finish(validator)?;
                 self.metrics.output_materializations.add(1);
 
-                let cursor = path.next_cursor(skip, path.semantic_start(), target)?;
+                let cursor = self.clamp_post_accept_cursor(path.next_cursor(
+                    skip,
+                    path.semantic_start(),
+                    target,
+                )?)?;
 
                 let match_id = self.scan_ctx.partition.next_match_number;
                 let next_match_number = checked_match_number_successor(match_id)?;

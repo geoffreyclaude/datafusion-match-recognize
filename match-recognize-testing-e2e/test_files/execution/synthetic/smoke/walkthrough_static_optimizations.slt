@@ -122,7 +122,7 @@ ORDER BY mn, seq;
 6 2 WARM
 
 # CASE_ID: EXS-SMK-WALK-OPT-GENERIC
-# The anchor requires the general scanner.
+# A trailing end anchor without a leading start anchor requires the general scanner.
 query IIT
 WITH readings(seq, temperature) AS (
     VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
@@ -133,14 +133,14 @@ FROM readings MATCH_RECOGNIZE (
     MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
     ALL ROWS PER MATCH
     AFTER MATCH SKIP PAST LAST ROW
-    PATTERN (^ COLD+ WARM)
+    PATTERN (COLD+ WARM $)
     DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
 )
 ORDER BY mn, seq;
 ----
-1 1 COLD
-2 1 COLD
-3 1 WARM
+4 1 COLD
+5 1 COLD
+6 1 WARM
 
 # CASE_ID: EXS-SMK-WALK-OPT-TERMINAL
 # Complete runs yield suffix matches with distinct match numbers.

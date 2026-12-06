@@ -327,6 +327,12 @@ fn lane_possessive_admission_requires_disjoint_consuming_exits() {
             .collect(),
         ..Default::default()
     };
+    let start = || Pattern::Symbol(Symbol::Start);
+    let anc_bc = concat(vec![start(), rep(sym("B"), OneOrMorePossessive), sym("C")]);
+    let anc_alt = concat(vec![
+        rep(sym("B"), RepetitionQuantifier::ZeroOrMorePossessive),
+        alt(vec![concat(vec![start(), sym("B")]), sym("C")]),
+    ]);
     for (pattern, relationships, admitted) in [
         // An end anchor supplies no consuming or unconditionally accepting exit.
         (
@@ -343,15 +349,9 @@ fn lane_possessive_admission_requires_disjoint_consuming_exits() {
             disjoint(&[]),
             false,
         ),
-        (
-            concat(vec![
-                Pattern::Symbol(Symbol::Start),
-                rep(sym("B"), OneOrMorePossessive),
-                sym("C"),
-            ]),
-            disjoint(&[("B", "C")]),
-            false,
-        ),
+        (anc_bc.clone(), disjoint(&[("B", "C")]), true),
+        (anc_bc, disjoint(&[]), false),
+        (anc_alt, disjoint(&[("B", "C")]), false),
         (pattern(sym("C")), disjoint(&[("B", "C")]), true),
         (pattern(sym("C")), disjoint(&[]), false),
         (pattern(sym("B")), disjoint(&[("B", "C")]), false),

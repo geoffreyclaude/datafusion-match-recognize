@@ -40,6 +40,7 @@ pub(crate) struct ExecutePatternInput {
     pub(crate) program: Arc<ExecutableMatchProgram>,
     pub(crate) partition_by_sort_keys: Vec<PhysicalSortExpr>,
     pub(crate) retention: PartitionRetention,
+    pub(crate) replay_free_pruning: bool,
     /// Number of leading rows in each physical halo partition that own
     /// candidate starts.
     pub(crate) candidate_start_core_rows: Option<NonZeroUsize>,
