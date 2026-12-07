@@ -3543,4 +3543,165 @@ beta => [1]"
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn parallel_keyed_halo_finalize_drops_hidden_byte_view_in_null_struct_key()
+    -> Result<()> {
+        use datafusion::arrow::array::{AsArray, StringViewArray, StructArray};
+        use datafusion::arrow::buffer::NullBuffer;
+        use datafusion::arrow::datatypes::{Fields, Int64Type};
+        use futures::StreamExt;
+
+        let hidden = "h".repeat(4 * 1024 * 1024);
+        let live = "valid_boundary_key_over_12_bytes";
+        let key_fields: Fields =
+            vec![Field::new("tag", DataType::Utf8View, false)].into();
+        let key_type = DataType::Struct(key_fields.clone());
+        let in_schema = Arc::new(Schema::new(vec![
+            Field::new("k", key_type.clone(), true),
+            Field::new(HALO_CHUNK_ID, DataType::UInt64, false),
+            Field::new("__mr_match_number", DataType::Int64, false),
+        ]));
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("k", key_type, true),
+            Field::new("__mr_match_number", DataType::Int64, false),
+        ]));
+
+        let make_batch = |tags: Vec<&str>,
+                          valid: Vec<bool>,
+                          chunks: Vec<u64>,
+                          local_mns: Vec<i64>|
+         -> Result<RecordBatch> {
+            let key_col: ArrayRef = Arc::new(StructArray::try_new(
+                key_fields.clone(),
+                vec![Arc::new(StringViewArray::from(tags)) as ArrayRef],
+                Some(NullBuffer::from(valid)),
+            )?);
+            Ok(RecordBatch::try_new(
+                Arc::clone(&in_schema),
+                vec![
+                    key_col,
+                    Arc::new(UInt64Array::from(chunks)),
+                    Arc::new(Int64Array::from(local_mns)),
+                ],
+            )?)
+        };
+
+        // ASC NULLS FIRST: batch 0 ends on a NULL struct hiding a 4 MiB string;
+        // batch 1 continues the NULL partition, then transitions to a live key.
+        let b0 = make_batch(vec![hidden.as_str()], vec![false], vec![0], vec![1])?;
+        let b1 = make_batch(
+            vec![hidden.as_str(), live],
+            vec![false, true],
+            vec![1, 0],
+            vec![1, 1],
+        )?;
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let sort_opt = SortOptions::new(false, true);
+        let mut stream = HaloFinalizeStream {
+            input: Box::pin(MemoryStream::try_new(
+                vec![b0.clone(), b1.clone()],
+                Arc::clone(&in_schema),
+                None,
+            )?),
+            schema: Arc::clone(&out_schema),
+            chunk_column: 1,
+            match_number_column: Some(2),
+            drop_columns: vec![1],
+            mode: HaloFinalizeStreamMode::ParallelKeyed {
+                partition_by_sort_keys: vec![(0, sort_opt)],
+                last_partition_key: None,
+            },
+            renumber: ChunkRenumberState::default(),
+            baseline: BaselineMetrics::new(&metrics, 0),
+        };
+
+        // Poll batch 0 and drop the output immediately so only the stream's
+        // retained boundary key remains alive.
+        let out0 = stream.next().await.expect("batch 0")?;
+        assert!(out0.column(0).is_null(0));
+        assert_eq!(out0.column(1).as_primitive::<Int64Type>().value(0), 1);
+        drop(out0);
+
+        let retained_bytes = match &stream.mode {
+            HaloFinalizeStreamMode::ParallelKeyed {
+                last_partition_key: Some(keys),
+                ..
+            } => {
+                assert_eq!(keys.len(), 1);
+                keys[0].to_data().validate_full()?;
+                assert!(keys[0].is_null(0));
+                assert!(
+                    keys[0]
+                        .as_struct()
+                        .column(0)
+                        .as_string_view()
+                        .data_buffers()
+                        .is_empty(),
+                    "retained NULL struct boundary key kept hidden byte-view buffers"
+                );
+                keys[0].get_array_memory_size()
+            }
+            _ => panic!("expected ParallelKeyed retained boundary key after batch 0"),
+        };
+        assert!(
+            retained_bytes < 4096,
+            "retained NULL struct boundary key held hidden payload: {retained_bytes} B"
+        );
+
+        // Poll batch 1: NULL partition continues to mn=2, live key resets to mn=1.
+        let out1 = stream.next().await.expect("batch 1")?;
+        assert!(out1.column(0).is_null(0));
+        assert!(out1.column(0).is_valid(1));
+        assert_eq!(
+            out1.column(0)
+                .as_struct()
+                .column(0)
+                .as_string_view()
+                .value(1),
+            live
+        );
+        assert_eq!(out1.column(1).as_primitive::<Int64Type>().values(), &[2, 1]);
+        assert!(stream.next().await.is_none());
+        assert!(matches!(
+            stream.mode,
+            HaloFinalizeStreamMode::ParallelKeyed {
+                last_partition_key: None,
+                ..
+            }
+        ));
+
+        // Exercise the same input through HaloFinalizeExec::try_new_parallel_keyed.
+        let source = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &[vec![b0, b1]],
+            in_schema,
+            None,
+        )?;
+        let exec = HaloFinalizeExec::try_new_parallel_keyed(
+            source,
+            out_schema,
+            vec![(0, sort_opt)],
+            1,
+            Some(2),
+            vec![1],
+        )?;
+        let batches = datafusion::physical_plan::collect(
+            Arc::new(exec),
+            Arc::new(TaskContext::default()),
+        )
+        .await?;
+        let mns: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(mns, vec![1, 2, 1]);
+        Ok(())
+    }
 }

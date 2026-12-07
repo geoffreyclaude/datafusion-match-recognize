@@ -2818,3 +2818,356 @@ async fn unbounded_filtered_window_keeps_streaming_parity() -> Result<()> {
     assert_eq!(mr_rows, 4);
     Ok(())
 }
+
+#[test]
+fn compact_array_reuses_non_view_sibling_buffers_zero_copy() -> Result<()> {
+    let huge = "h".repeat(1024 * 1024);
+    let live = "live_view_value_over_12_bytes";
+    let views: ArrayRef = Arc::new(StringViewArray::from(vec![huge.as_str(), live]));
+    let ints_values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..131_072));
+    let ints: ArrayRef = Arc::new(ListArray::try_new(
+        Arc::new(Field::new_list_field(DataType::Int32, false)),
+        OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 65_536, 131_072])),
+        ints_values,
+        None,
+    )?);
+    let struct_arr: ArrayRef = Arc::new(StructArray::try_new(
+        vec![
+            Field::new("view", DataType::Utf8View, true),
+            Field::new(
+                "ints",
+                DataType::List(Arc::new(Field::new_list_field(DataType::Int32, false))),
+                false,
+            ),
+        ]
+        .into(),
+        vec![views, ints],
+        None,
+    )?);
+
+    let taken = take(struct_arr.as_ref(), &UInt64Array::from(vec![1]), None)?;
+    let compacted = compact_array(&taken)?;
+    compacted.to_data().validate_full()?;
+
+    let taken_struct = taken.as_struct();
+    let out_struct = compacted.as_struct();
+    assert!(
+        Arc::ptr_eq(out_struct.column(1), taken_struct.column(1)),
+        "expected non-view List<Int32> sibling to be reused zero-copy"
+    );
+    let out_view = out_struct.column(0).as_string_view();
+    assert_eq!(out_view.value(0), live);
+    assert_eq!(
+        out_view
+            .data_buffers()
+            .iter()
+            .map(Buffer::len)
+            .sum::<usize>(),
+        live.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn compact_array_drops_hidden_byte_views_in_null_leaves_and_nested_containers()
+-> Result<()> {
+    let hidden = "x".repeat(4 * 1024 * 1024);
+    let live = "live_string_over_12_bytes";
+    let total_payload_bytes = |arr: &ArrayRef| -> usize {
+        match arr.data_type() {
+            DataType::Utf8View => arr
+                .as_string_view()
+                .data_buffers()
+                .iter()
+                .map(Buffer::len)
+                .sum(),
+            DataType::BinaryView => arr
+                .as_binary_view()
+                .data_buffers()
+                .iter()
+                .map(Buffer::len)
+                .sum(),
+            _ => unreachable!(),
+        }
+    };
+
+    // 1. NULL Utf8View and BinaryView rows whose descriptors still point at a 4 MiB payload.
+    let base_str = StringViewArray::from(vec![hidden.as_str()]);
+    let null_str: ArrayRef = Arc::new(StringViewArray::try_new(
+        base_str.views().clone(),
+        base_str.data_buffers().to_vec(),
+        Some(NullBuffer::from(vec![false])),
+    )?);
+    let compacted_str = compact_array(&null_str)?;
+    compacted_str.to_data().validate_full()?;
+    assert!(compacted_str.is_null(0));
+    assert_eq!(total_payload_bytes(&compacted_str), 0);
+    assert_eq!(compacted_str.as_string_view().views()[0], 0);
+
+    let base_bin = BinaryViewArray::from(vec![hidden.as_bytes()]);
+    let null_bin: ArrayRef = Arc::new(BinaryViewArray::try_new(
+        base_bin.views().clone(),
+        base_bin.data_buffers().to_vec(),
+        Some(NullBuffer::from(vec![false])),
+    )?);
+    let compacted_bin = compact_array(&null_bin)?;
+    compacted_bin.to_data().validate_full()?;
+    assert!(compacted_bin.is_null(0));
+    assert_eq!(total_payload_bytes(&compacted_bin), 0);
+    assert_eq!(compacted_bin.as_binary_view().views()[0], 0);
+
+    // 2. NULL outer Struct wrapping a physically valid 4 MiB Utf8View plus a valid sibling row.
+    let struct_views: ArrayRef =
+        Arc::new(StringViewArray::from(vec![hidden.as_str(), live]));
+    let outer_struct: ArrayRef = Arc::new(StructArray::try_new(
+        vec![Field::new("s", DataType::Utf8View, false)].into(),
+        vec![struct_views],
+        Some(NullBuffer::from(vec![false, true])),
+    )?);
+    let compacted_struct = compact_array(&outer_struct)?;
+    compacted_struct.to_data().validate_full()?;
+    assert!(compacted_struct.is_null(0));
+    assert!(compacted_struct.is_valid(1));
+    let child_view = compacted_struct.as_struct().column(0);
+    assert_eq!(child_view.as_string_view().value(1), live);
+    assert_eq!(total_payload_bytes(child_view), live.len());
+    assert!(compacted_struct.get_array_memory_size() < 4096);
+
+    let taken_null_row = take(outer_struct.as_ref(), &UInt64Array::from(vec![0]), None)?;
+    let compacted_null_row = compact_array(&taken_null_row)?;
+    compacted_null_row.to_data().validate_full()?;
+    assert!(compacted_null_row.is_null(0));
+    assert_eq!(
+        total_payload_bytes(compacted_null_row.as_struct().column(0)),
+        0
+    );
+    assert!(compacted_null_row.get_array_memory_size() < 4096);
+
+    // 3. NULL outer Struct wrapping List<Utf8View>, LargeList<Utf8View>,
+    //    FixedSizeList<Utf8View, 2>, and Map<Utf8View, Utf8View>.
+    let item_field = Arc::new(Field::new_list_field(DataType::Utf8View, false));
+    let list_child: ArrayRef =
+        Arc::new(StringViewArray::from(vec![hidden.as_str(), live]));
+    let list_arr: ArrayRef = Arc::new(ListArray::try_new(
+        Arc::clone(&item_field),
+        OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1, 2])),
+        Arc::clone(&list_child),
+        None,
+    )?);
+    let large_list_arr: ArrayRef = Arc::new(LargeListArray::try_new(
+        Arc::clone(&item_field),
+        OffsetBuffer::new(ScalarBuffer::from(vec![0i64, 1, 2])),
+        list_child,
+        None,
+    )?);
+    let fsl_values: ArrayRef = Arc::new(StringViewArray::from(vec![
+        hidden.as_str(),
+        hidden.as_str(),
+        live,
+        "inline",
+    ]));
+    let fsl_arr: ArrayRef = Arc::new(FixedSizeListArray::try_new(
+        Arc::clone(&item_field),
+        2,
+        fsl_values,
+        None,
+    )?);
+    let map_entries_fields: datafusion::arrow::datatypes::Fields = vec![
+        Field::new("keys", DataType::Utf8View, false),
+        Field::new("values", DataType::Utf8View, true),
+    ]
+    .into();
+    let map_entries = StructArray::try_new(
+        map_entries_fields.clone(),
+        vec![
+            Arc::new(StringViewArray::from(vec![hidden.as_str(), live])) as ArrayRef,
+            Arc::new(StringViewArray::from(vec![hidden.as_str(), live])) as ArrayRef,
+        ],
+        None,
+    )?;
+    let map_field = Arc::new(Field::new(
+        "entries",
+        DataType::Struct(map_entries_fields),
+        false,
+    ));
+    let map_arr: ArrayRef = Arc::new(MapArray::try_new(
+        map_field,
+        OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1, 2])),
+        map_entries,
+        None,
+        false,
+    )?);
+
+    for nested in [list_arr, large_list_arr, fsl_arr, map_arr] {
+        let wrapped: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("c", nested.data_type().clone(), false)].into(),
+            vec![nested],
+            Some(NullBuffer::from(vec![false, true])),
+        )?);
+        let compacted = compact_array(&wrapped)?;
+        compacted.to_data().validate_full()?;
+        assert!(compacted.is_null(0));
+        assert!(compacted.is_valid(1));
+        assert!(
+            compacted.get_array_memory_size() < 8192,
+            "hidden payload survived compaction for {}: {} B",
+            wrapped.data_type(),
+            compacted.get_array_memory_size()
+        );
+        // Taking only the NULL row must drop every payload byte.
+        let null_only = take(wrapped.as_ref(), &UInt64Array::from(vec![0]), None)?;
+        let compacted_null_only = compact_array(&null_only)?;
+        compacted_null_only.to_data().validate_full()?;
+        assert!(compacted_null_only.is_null(0));
+        assert!(compacted_null_only.get_array_memory_size() < 4096);
+    }
+
+    // Sliced List<Utf8View> with 4 MiB payload outside the live slice bounds.
+    let sliced_list_src: ArrayRef = Arc::new(ListArray::try_new(
+        Arc::clone(&item_field),
+        OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1, 2, 3])),
+        Arc::new(StringViewArray::from(vec![
+            hidden.as_str(),
+            live,
+            hidden.as_str(),
+        ])),
+        None,
+    )?);
+    let sliced_list = sliced_list_src.slice(1, 1);
+    let compacted_sliced = compact_array(&sliced_list)?;
+    compacted_sliced.to_data().validate_full()?;
+    assert_eq!(
+        total_payload_bytes(compacted_sliced.as_list::<i32>().values()),
+        live.len()
+    );
+    assert_eq!(
+        compacted_sliced
+            .as_list::<i32>()
+            .value(0)
+            .as_string_view()
+            .value(0),
+        live
+    );
+
+    // Standalone NULL List<Utf8View> (non-empty offset range under NULL row) and
+    // standalone NULL FixedSizeList<Utf8View, 2> drop hidden payloads too.
+    let null_list: ArrayRef = Arc::new(ListArray::try_new(
+        Arc::clone(&item_field),
+        OffsetBuffer::new(ScalarBuffer::from(vec![0i32, 1, 2])),
+        Arc::new(StringViewArray::from(vec![hidden.as_str(), live])),
+        Some(NullBuffer::from(vec![false, true])),
+    )?);
+    let compacted_null_list = compact_array(&null_list)?;
+    compacted_null_list.to_data().validate_full()?;
+    assert!(compacted_null_list.is_null(0));
+    assert_eq!(
+        total_payload_bytes(compacted_null_list.as_list::<i32>().values()),
+        live.len()
+    );
+
+    let null_fsl: ArrayRef = Arc::new(FixedSizeListArray::try_new(
+        Arc::clone(&item_field),
+        2,
+        Arc::new(StringViewArray::from(vec![
+            hidden.as_str(),
+            hidden.as_str(),
+            live,
+            "inline",
+        ])),
+        Some(NullBuffer::from(vec![false, true])),
+    )?);
+    let compacted_null_fsl = compact_array(&null_fsl)?;
+    compacted_null_fsl.to_data().validate_full()?;
+    assert!(compacted_null_fsl.is_null(0));
+    assert_eq!(
+        total_payload_bytes(compacted_null_fsl.as_fixed_size_list().values()),
+        live.len()
+    );
+
+    // 4. NULL outer Struct -> (NULL | valid) inner Struct -> non-nullable Utf8View child
+    //    (plus a non-nullable Null sibling when the inner Struct is also NULL).
+    for include_null_sibling in [true, false] {
+        let (inner_fields, inner_cols, inner_nulls) = if include_null_sibling {
+            (
+                vec![
+                    Field::new("leaf", DataType::Utf8View, false),
+                    Field::new("n", DataType::Null, false),
+                ],
+                vec![
+                    Arc::new(StringViewArray::from(vec![hidden.as_str()])) as ArrayRef,
+                    new_null_array(&DataType::Null, 1),
+                ],
+                Some(NullBuffer::from(vec![false])),
+            )
+        } else {
+            (
+                vec![Field::new("leaf", DataType::Utf8View, false)],
+                vec![Arc::new(StringViewArray::from(vec![hidden.as_str()])) as ArrayRef],
+                None,
+            )
+        };
+        let inner: ArrayRef = Arc::new(StructArray::try_new(
+            inner_fields.into(),
+            inner_cols,
+            inner_nulls,
+        )?);
+        let nested_struct: ArrayRef = Arc::new(StructArray::try_new(
+            vec![Field::new("inner", inner.data_type().clone(), true)].into(),
+            vec![inner],
+            Some(NullBuffer::from(vec![false])),
+        )?);
+        let compacted = compact_array(&nested_struct)?;
+        compacted.to_data().validate_full()?;
+        assert!(compacted.is_null(0));
+        let leaf = compacted.as_struct().column(0).as_struct().column(0);
+        assert_eq!(total_payload_bytes(leaf), 0);
+        assert!(leaf.nulls().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_byte_view_splits_blocks_and_handles_oversized_views() -> Result<()> {
+    let masked_big = "m".repeat(100);
+    let v20 = "a".repeat(20);
+    let v18 = "b".repeat(18);
+    let v60 = "c".repeat(60);
+    let v25 = "d".repeat(25);
+    let base = StringViewArray::from(vec![
+        masked_big.as_str(),
+        v20.as_str(),
+        "hi",
+        v18.as_str(),
+        v60.as_str(),
+        masked_big.as_str(),
+        v25.as_str(),
+    ]);
+    // Row 0 is physically NULL; row 5 is masked by an ancestor bitmap.
+    let arr: ArrayRef = Arc::new(StringViewArray::try_new(
+        base.views().clone(),
+        base.data_buffers().to_vec(),
+        Some(NullBuffer::from(vec![
+            false, true, true, true, true, true, true,
+        ])),
+    )?);
+    let ancestor = ValidMask::Bitmap(NullBuffer::from(vec![
+        true, true, true, true, true, false, true,
+    ]));
+
+    let out =
+        compact_byte_view_with_max_block_size(arr.as_string_view(), &arr, &ancestor, 40)?;
+    out.to_data().validate_full()?;
+    let view = out.as_string_view();
+    let block_lens: Vec<usize> = view.data_buffers().iter().map(Buffer::len).collect();
+    assert_eq!(block_lens, vec![38, 60, 25]);
+    assert!(view.is_null(0));
+    assert_eq!(view.views()[0], 0);
+    assert_eq!(view.value(1), v20);
+    assert_eq!(view.value(2), "hi");
+    assert_eq!(view.value(3), v18);
+    assert_eq!(view.value(4), v60);
+    assert!(view.is_valid(5));
+    assert_eq!(view.views()[5], 0);
+    assert_eq!(view.value(6), v25);
+    Ok(())
+}

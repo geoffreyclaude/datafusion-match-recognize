@@ -26,15 +26,22 @@ use std::sync::Arc;
 
 use crate::execution::common::decimal::DecimalAverager;
 use datafusion::arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array,
-    FixedSizeListArray, Float64Array, GenericStringBuilder, Int32Array, Int64Array,
-    LargeListArray, LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray,
-    StringViewArray, StringViewBuilder, StructArray, UInt64Array, new_null_array,
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, BooleanBufferBuilder,
+    ByteView, Decimal128Array, FixedSizeListArray, Float64Array, GenericByteViewArray,
+    GenericStringBuilder, Int32Array, Int64Array, LargeListArray, LargeStringArray,
+    ListArray, MAX_INLINE_VIEW_LEN, MapArray, OffsetSizeTrait, PrimitiveArray,
+    StringArray, StringViewArray, StringViewBuilder, StructArray, UInt64Array,
+    new_null_array,
 };
+use datafusion::arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{cast, concat, concat_batches, take};
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{
+    ByteViewType, DataType, Decimal128Type, Schema, SchemaRef,
+};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::{Result, ScalarValue, exec_err, tree_node::TreeNodeRecursion};
+use datafusion::common::{
+    Result, ScalarValue, exec_err, internal_datafusion_err, tree_node::TreeNodeRecursion,
+};
 use datafusion::execution::{
     TaskContext,
     memory_pool::{MemoryConsumer, MemoryReservation},
@@ -1401,19 +1408,297 @@ fn supports_streaming_compaction(dt: &DataType) -> bool {
     }
 }
 
+/// Packing target per compacted byte-view data block (matches Arrow's
+/// `GenericByteViewArray::gc` `i32::MAX` block limit). Individual valid views
+/// exceeding this target still receive a dedicated block at offset 0.
+const MAX_BYTE_VIEW_BLOCK_SIZE: usize = i32::MAX as usize;
+
+/// Returns `true` when `dt` is a byte-view type or a nested container that may
+/// hold one. Subtrees without byte views are already detached by Arrow `take`
+/// and can be reused zero-copy.
+fn contains_byte_view(dt: &DataType) -> bool {
+    match dt {
+        DataType::Utf8View | DataType::BinaryView => true,
+        DataType::Struct(fields) => {
+            fields.iter().any(|f| contains_byte_view(f.data_type()))
+        }
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => contains_byte_view(f.data_type()),
+        _ => false,
+    }
+}
+
+/// Effective logical validity carried from ancestor containers into children.
+/// `AllNull` avoids allocating an expanded bitmap when a parent row (such as a
+/// 1-row boundary key or an all-null fixed-size list) masks every child slot.
+enum ValidMask {
+    AllValid,
+    AllNull,
+    Bitmap(NullBuffer),
+}
+
+impl ValidMask {
+    fn combine(parent: &Self, own: Option<&NullBuffer>, len: usize) -> Self {
+        if len == 0 {
+            return Self::AllValid;
+        }
+        if matches!(parent, Self::AllNull)
+            || own.is_some_and(|nulls| nulls.null_count() == len)
+        {
+            return Self::AllNull;
+        }
+        let own = own.filter(|nulls| nulls.null_count() > 0);
+        match (parent, own) {
+            (Self::AllValid, None) => Self::AllValid,
+            (Self::AllValid, Some(n)) => Self::Bitmap(n.clone()),
+            (Self::Bitmap(p), None) => Self::Bitmap(p.clone()),
+            (Self::Bitmap(p), Some(n)) => {
+                let merged = NullBuffer::new(p.inner() & n.inner());
+                if merged.null_count() == len {
+                    Self::AllNull
+                } else {
+                    Self::Bitmap(merged)
+                }
+            }
+            (Self::AllNull, _) => unreachable!(),
+        }
+    }
+
+    fn is_valid(&self, index: usize) -> bool {
+        match self {
+            Self::AllValid => true,
+            Self::AllNull => false,
+            Self::Bitmap(nulls) => nulls.is_valid(index),
+        }
+    }
+}
+
+/// Maps parent list/map logical validity and live offset bounds onto the child
+/// values array so elements hidden behind NULL rows or outside sliced offsets
+/// are treated as masked.
+fn list_child_mask<O: OffsetSizeTrait>(
+    offsets: &OffsetBuffer<O>,
+    child_len: usize,
+    effective: &ValidMask,
+) -> ValidMask {
+    if child_len == 0 {
+        return ValidMask::AllValid;
+    }
+    if matches!(effective, ValidMask::AllNull) {
+        return ValidMask::AllNull;
+    }
+    let slice = offsets.as_ref();
+    let len = slice.len() - 1;
+    let first = slice[0].as_usize();
+    let last = slice[len].as_usize();
+    if matches!(effective, ValidMask::AllValid) && first == 0 && last == child_len {
+        return ValidMask::AllValid;
+    }
+    let has_hidden_elements = first > 0
+        || last < child_len
+        || (0..len).any(|i| {
+            !effective.is_valid(i) && slice[i + 1].as_usize() > slice[i].as_usize()
+        });
+    if !has_hidden_elements {
+        return ValidMask::AllValid;
+    }
+    let mut builder = BooleanBufferBuilder::new(child_len);
+    if first > 0 {
+        builder.append_n(first, false);
+    }
+    for i in 0..len {
+        let count = slice[i + 1].as_usize() - slice[i].as_usize();
+        if count > 0 {
+            builder.append_n(count, effective.is_valid(i));
+        }
+    }
+    if last < child_len {
+        builder.append_n(child_len - last, false);
+    }
+    let nulls = NullBuffer::new(builder.finish());
+    if nulls.null_count() == child_len {
+        ValidMask::AllNull
+    } else if nulls.null_count() == 0 {
+        ValidMask::AllValid
+    } else {
+        ValidMask::Bitmap(nulls)
+    }
+}
+
+/// Compacts a byte-view leaf while zeroing descriptors masked by `mask` or
+/// `array.nulls()` and copying only live non-inline payloads. Preserves
+/// `array.nulls()` unchanged so non-nullable child fields remain valid under
+/// Arrow's `ArrayData::validate_full()`.
+fn compact_byte_view_with_max_block_size<T: ByteViewType>(
+    array: &GenericByteViewArray<T>,
+    array_ref: &ArrayRef,
+    mask: &ValidMask,
+    max_block_size: usize,
+) -> Result<ArrayRef> {
+    let len = array.len();
+    let effective = ValidMask::combine(mask, array.nulls(), len);
+    if len == 0 {
+        return if array.data_buffers().is_empty() {
+            Ok(Arc::clone(array_ref))
+        } else {
+            Ok(Arc::new(GenericByteViewArray::<T>::try_new(
+                ScalarBuffer::from(Vec::<u128>::new()),
+                vec![],
+                array.nulls().cloned(),
+            )?))
+        };
+    }
+    if matches!(effective, ValidMask::AllValid) && array.data_buffers().is_empty() {
+        return Ok(Arc::clone(array_ref));
+    }
+    if matches!(effective, ValidMask::AllNull) {
+        if array.data_buffers().is_empty() && array.views().iter().all(|&v| v == 0) {
+            return Ok(Arc::clone(array_ref));
+        }
+        return Ok(Arc::new(GenericByteViewArray::<T>::try_new(
+            ScalarBuffer::from(vec![0u128; len]),
+            vec![],
+            array.nulls().cloned(),
+        )?));
+    }
+
+    let views = array.views();
+    let src_buffers = array.data_buffers();
+    let mut block_sizes: Vec<usize> = Vec::new();
+    let mut current_block: usize = 0;
+
+    for (i, &raw) in views.iter().enumerate() {
+        if !effective.is_valid(i) {
+            continue;
+        }
+        let view_len = raw as u32 as usize;
+        if view_len <= MAX_INLINE_VIEW_LEN as usize {
+            continue;
+        }
+        if view_len > max_block_size {
+            if current_block > 0 {
+                block_sizes.push(current_block);
+                current_block = 0;
+            }
+            block_sizes.push(view_len);
+        } else if current_block > 0 && view_len > max_block_size - current_block {
+            block_sizes.push(current_block);
+            current_block = view_len;
+        } else {
+            current_block += view_len;
+        }
+    }
+    if current_block > 0 {
+        block_sizes.push(current_block);
+    }
+
+    if block_sizes.is_empty() {
+        let out_views = if matches!(effective, ValidMask::AllValid) {
+            views.clone()
+        } else {
+            ScalarBuffer::from(
+                views
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &raw)| if effective.is_valid(i) { raw } else { 0 })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        return Ok(Arc::new(GenericByteViewArray::<T>::try_new(
+            out_views,
+            vec![],
+            array.nulls().cloned(),
+        )?));
+    }
+
+    let mut out_views = Vec::with_capacity(len);
+    let mut out_buffers = Vec::with_capacity(block_sizes.len());
+    let mut block_idx = 0usize;
+    let mut current_buf = Vec::with_capacity(block_sizes[0]);
+
+    for (i, &raw) in views.iter().enumerate() {
+        if !effective.is_valid(i) {
+            out_views.push(0);
+            continue;
+        }
+        let view_len = raw as u32 as usize;
+        if view_len <= MAX_INLINE_VIEW_LEN as usize {
+            out_views.push(raw);
+            continue;
+        }
+        let mut bv = ByteView::from(raw);
+        let src_buf = src_buffers.get(bv.buffer_index as usize).ok_or_else(|| {
+            internal_datafusion_err!("byte view buffer index out of bounds")
+        })?;
+        let start = bv.offset as usize;
+        let end = start
+            .checked_add(view_len)
+            .ok_or_else(|| internal_datafusion_err!("byte view slice overflow"))?;
+        let slice = src_buf
+            .get(start..end)
+            .ok_or_else(|| internal_datafusion_err!("byte view slice out of bounds"))?;
+
+        if current_buf.len() == block_sizes[block_idx] {
+            out_buffers.push(Buffer::from_vec(current_buf));
+            block_idx += 1;
+            current_buf = Vec::with_capacity(block_sizes[block_idx]);
+        }
+        let new_offset = u32::try_from(current_buf.len())
+            .map_err(|_| internal_datafusion_err!("byte view offset exceeds u32::MAX"))?;
+        let new_buffer_index = u32::try_from(block_idx).map_err(|_| {
+            internal_datafusion_err!("byte view buffer count exceeds u32::MAX")
+        })?;
+        current_buf.extend_from_slice(slice);
+        bv.buffer_index = new_buffer_index;
+        bv.offset = new_offset;
+        out_views.push(bv.as_u128());
+    }
+    debug_assert_eq!(current_buf.len(), block_sizes[block_idx]);
+    debug_assert_eq!(block_idx + 1, block_sizes.len());
+    out_buffers.push(Buffer::from_vec(current_buf));
+
+    Ok(Arc::new(GenericByteViewArray::<T>::try_new(
+        ScalarBuffer::from(out_views),
+        out_buffers,
+        array.nulls().cloned(),
+    )?))
+}
+
 // `take` copies nested offsets and fixed-width buffers, but byte views still
-// share their old backing buffers. Collect them recursively before retention.
+// share their old backing buffers. Compact byte-view leaves recursively while
+// carrying ancestor validity so masked payloads are dropped and non-view
+// sibling subtrees stay zero-copy.
 pub(super) fn compact_array(array: &ArrayRef) -> Result<ArrayRef> {
+    compact_array_with_mask(array, &ValidMask::AllValid)
+}
+
+fn compact_array_with_mask(array: &ArrayRef, mask: &ValidMask) -> Result<ArrayRef> {
+    if !contains_byte_view(array.data_type()) {
+        return Ok(Arc::clone(array));
+    }
     Ok(match array.data_type() {
-        DataType::Utf8View => Arc::new(array.as_string_view().gc()),
-        DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
+        DataType::Utf8View => compact_byte_view_with_max_block_size(
+            array.as_string_view(),
+            array,
+            mask,
+            MAX_BYTE_VIEW_BLOCK_SIZE,
+        )?,
+        DataType::BinaryView => compact_byte_view_with_max_block_size(
+            array.as_binary_view(),
+            array,
+            mask,
+            MAX_BYTE_VIEW_BLOCK_SIZE,
+        )?,
         DataType::Struct(fields) => {
             let a = array.as_struct();
+            let effective = ValidMask::combine(mask, a.nulls(), a.len());
             Arc::new(StructArray::try_new_with_length(
                 fields.clone(),
                 a.columns()
                     .iter()
-                    .map(compact_array)
+                    .map(|col| compact_array_with_mask(col, &effective))
                     .collect::<Result<_>>()?,
                 a.nulls().cloned(),
                 a.len(),
@@ -1421,35 +1706,57 @@ pub(super) fn compact_array(array: &ArrayRef) -> Result<ArrayRef> {
         }
         DataType::List(field) => {
             let a = array.as_list::<i32>();
+            let effective = ValidMask::combine(mask, a.nulls(), a.len());
+            let child_mask = list_child_mask(a.offsets(), a.values().len(), &effective);
             Arc::new(ListArray::try_new(
                 Arc::clone(field),
                 a.offsets().clone(),
-                compact_array(a.values())?,
+                compact_array_with_mask(a.values(), &child_mask)?,
                 a.nulls().cloned(),
             )?)
         }
         DataType::LargeList(field) => {
             let a = array.as_list::<i64>();
+            let effective = ValidMask::combine(mask, a.nulls(), a.len());
+            let child_mask = list_child_mask(a.offsets(), a.values().len(), &effective);
             Arc::new(LargeListArray::try_new(
                 Arc::clone(field),
                 a.offsets().clone(),
-                compact_array(a.values())?,
+                compact_array_with_mask(a.values(), &child_mask)?,
                 a.nulls().cloned(),
             )?)
         }
         DataType::FixedSizeList(field, size) => {
             let a = array.as_fixed_size_list();
+            let effective = ValidMask::combine(mask, a.nulls(), a.len());
+            let child_mask = match &effective {
+                ValidMask::AllValid => ValidMask::AllValid,
+                ValidMask::AllNull => ValidMask::AllNull,
+                ValidMask::Bitmap(_) if *size <= 0 => ValidMask::AllValid,
+                ValidMask::Bitmap(nulls) => {
+                    ValidMask::Bitmap(nulls.try_expand(*size as usize).map_err(|e| {
+                        internal_datafusion_err!(
+                            "fixed-size list null mask expansion failed: {e}"
+                        )
+                    })?)
+                }
+            };
             Arc::new(FixedSizeListArray::try_new_with_length(
                 Arc::clone(field),
                 *size,
-                compact_array(a.values())?,
+                compact_array_with_mask(a.values(), &child_mask)?,
                 a.nulls().cloned(),
                 a.len(),
             )?)
         }
         DataType::Map(field, ordered) => {
             let a = array.as_map();
-            let entries = compact_array(&(Arc::new(a.entries().clone()) as ArrayRef))?;
+            let effective = ValidMask::combine(mask, a.nulls(), a.len());
+            let child_mask = list_child_mask(a.offsets(), a.entries().len(), &effective);
+            let entries = compact_array_with_mask(
+                &(Arc::new(a.entries().clone()) as ArrayRef),
+                &child_mask,
+            )?;
             Arc::new(MapArray::try_new(
                 Arc::clone(field),
                 a.offsets().clone(),
