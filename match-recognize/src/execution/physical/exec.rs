@@ -167,17 +167,15 @@ pub(crate) struct PlannedRuntimePolicy {
     bounded_streaming_memory: bool,
 }
 
-fn replay_free_pruning_eligible(
-    bound: &BoundMatchPlan,
-    retention: PartitionRetention,
-    compact_paths_disabled: bool,
-    replay_free_disabled: bool,
-) -> bool {
+fn supports_pruned_output(bound: &BoundMatchPlan) -> bool {
     use crate::execution::common::compaction::supports_flat_compaction;
     use crate::execution::matching::SelectedValue;
 
     let program = bound.program.as_ref();
     let output = program.output_plan();
+    let ExecutableOutputFinalizer::DirectCounts { summaries } = output.finalizer() else {
+        return false;
+    };
     let stream = output.stream();
     let input_schema = bound.layout.input.schema();
     let supports_col = |i: usize| {
@@ -186,26 +184,7 @@ fn replay_free_pruning_eligible(
             .get(i)
             .is_some_and(|f| supports_flat_compaction(f.data_type()))
     };
-    !replay_free_disabled
-        && !compact_paths_disabled
-        && retention == PartitionRetention::ThresholdSafe
-        && matches!(
-            program.after_match_skip(),
-            ResolvedAfterMatchSkip::PastLastRow
-        )
-        && program.compiled_automaton().min_match_rows() > 0
-        && program
-            .base_variant()
-            .lane_scan_program()
-            .is_some_and(|lane| {
-                lane.exact_capacity
-                    && (program.is_mandatory_start_anchor_prunable()
-                        || (program.is_purely_static_skippable()
-                            && !lane.requires_partition_end()
-                            && (lane.greedy_prefix_mask != 0
-                                || !lane.sim_dom.is_empty())))
-            })
-        && matches!(program.rows_per_match(), RowsPerMatch::OneRow)
+    matches!(program.rows_per_match(), RowsPerMatch::OneRow)
         && !stream.emits_navigation_buffer_rows()
         && stream.navigation_offsets().is_zero()
         && !stream.has_classifier()
@@ -217,19 +196,15 @@ fn replay_free_pruning_eligible(
             .passthrough_input_indices()
             .iter()
             .all(|&i| supports_col(i))
-        && matches!(
-            output.finalizer(),
-            ExecutableOutputFinalizer::DirectCounts { summaries }
-                if summaries.iter().all(|s| match s.value() {
-                    SelectedValue::Count | SelectedValue::Metadata(_) => true,
-                    SelectedValue::Edge(e) => {
-                        e.logical_offset == 0 && e.physical_shift == 0 && supports_col(e.input_column)
-                    }
-                    SelectedValue::Reduction(r) => {
-                        r.managed_aggregate.is_none() && r.input_column < input_schema.fields().len()
-                    }
-                })
-        )
+        && summaries.iter().all(|s| match s.value() {
+            SelectedValue::Count | SelectedValue::Metadata(_) => true,
+            SelectedValue::Edge(e) => {
+                e.logical_offset == 0
+                    && e.physical_shift == 0
+                    && supports_col(e.input_column)
+            }
+            SelectedValue::Reduction(r) => r.input_column < input_schema.fields().len(),
+        })
         && bound.layout.partition_by.iter().all(|e| {
             e.data_type(input_schema.as_ref())
                 .is_ok_and(|dt| supports_flat_compaction(&dt))
@@ -245,18 +220,38 @@ impl PlannedRuntimePolicy {
     ) -> Self {
         let program = bound.program.as_ref();
         let retention = PartitionRetention::for_program(program);
-        let replay_free_pruning = replay_free_pruning_eligible(
-            bound,
-            retention,
-            compact_paths_disabled,
-            replay_free_disabled,
-        );
+        let lane = program.base_variant().lane_scan_program();
+        // Exact capacity rules out forks only with a nonempty frame.
+        // Even overflow recovery must be local, so exclude row coordinates.
+        let vm = program.vm_program();
+        let local_registers = vm.aggregate_backend_set().is_registers_only()
+            && vm
+                .bound_state_cells()
+                .iter()
+                .all(|cell| cell.source().is_register_state_local())
+            && vm
+                .navigation_layout()
+                .is_none_or(|layout| !layout.has_navigation());
+        let replay_free_pruning = !replay_free_disabled
+            && !compact_paths_disabled
+            && retention == PartitionRetention::ThresholdSafe
+            && matches!(
+                program.after_match_skip(),
+                ResolvedAfterMatchSkip::PastLastRow
+            )
+            && program.compiled_automaton().min_match_rows() > 0
+            && lane.is_some_and(|lane| {
+                lane.exact_capacity
+                    && !lane.requires_partition_end()
+                    && (local_registers
+                        || program.is_mandatory_start_anchor_prunable()
+                        || (program.is_purely_static_skippable()
+                            && (lane.greedy_prefix_mask != 0
+                                || !lane.sim_dom.is_empty())))
+            })
+            && supports_pruned_output(bound);
         let bounded_streaming_memory = replay_free_pruning
-            && bound
-                .program
-                .base_variant()
-                .lane_scan_program()
-                .is_some_and(|lane| lane.bounded_replay_lag.is_some());
+            && lane.is_some_and(|lane| lane.bounded_replay_lag.is_some());
         Self {
             pattern_compile_limits,
             compact_paths_disabled,

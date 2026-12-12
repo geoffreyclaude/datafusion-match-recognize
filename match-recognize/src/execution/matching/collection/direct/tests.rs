@@ -1548,3 +1548,95 @@ fn post_candidate_yield_completes_finished_partition_immediately() -> Result<()>
     }
     Ok(())
 }
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn closed_direct_driver_omits_runs_for_optimistic_register_measures() -> Result<()>
+{
+    use crate::execution::physical::MatchRecognizePatternExec;
+    use datafusion::arrow::array::{Decimal128Array, Float64Array};
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::datasource::MemTable;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::prelude::SessionConfig;
+
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef),
+        ("v", Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]))),
+        (
+            "d",
+            Arc::new(
+                Decimal128Array::from(vec![100, 200, 300])
+                    .with_precision_and_scale(12, 2)?,
+            ),
+        ),
+    ])?;
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(1)),
+    )?;
+    ctx.register_table(
+        "t",
+        Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?),
+    )?;
+
+    for (measures, define, expected_demand, expected_track_history) in [
+        (
+            "SUM(A.v) AS s",
+            "A AS SUM(A.v) >= 0.0, B AS TRUE",
+            ClassifierDemand::Symbols(0),
+            false,
+        ),
+        (
+            "FIRST(A.id) AS f, SUM(A.v) AS s",
+            "A AS SUM(A.v) >= 0.0, B AS TRUE",
+            ClassifierDemand::Symbols(1),
+            true,
+        ),
+        (
+            "SUM(A.d) AS s",
+            "A AS SUM(A.d) >= 0, B AS TRUE",
+            ClassifierDemand::Symbols(0),
+            false,
+        ),
+    ] {
+        let sql = format!(
+            "SELECT * FROM t MATCH_RECOGNIZE (ORDER BY id MEASURES {measures} \
+             ONE ROW PER MATCH PATTERN (A B A) DEFINE {define})"
+        );
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let mut program = None;
+        plan.apply(|node| {
+            if let Some(mr) = node.downcast_ref::<MatchRecognizePatternExec>() {
+                program = Some(Arc::clone(mr.program()));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let program = program.expect("MatchRecognizePatternExec");
+        let matcher =
+            PatternMatcher::from_executable(&program, &MatchRecognizeConfig::default());
+        let input_schema = Arc::clone(&program.input_schema);
+        let collection = BatchCollection::try_new(
+            vec![RecordBatch::new_empty(Arc::clone(&input_schema))],
+            input_schema,
+        )?;
+        let accumulator = MatchAccumulator::try_new_unbounded(
+            Arc::clone(program.compiled_automaton()),
+            16,
+            Arc::clone(program.output_plan()),
+        )?;
+        let driver = ClosedDirectDriver::try_new(
+            &matcher,
+            &collection,
+            0,
+            &accumulator,
+            YieldPolicy::Disabled,
+        )
+        .expect("optimistic register query must admit ClosedDirectDriver");
+        assert_eq!(driver.classifier_demand, expected_demand, "{measures}");
+        assert_eq!(driver.track_history, expected_track_history, "{measures}");
+    }
+    Ok(())
+}

@@ -578,9 +578,11 @@ impl AwareEngine {
             return Ok(());
         }
         let cols = self.scan.pinned_input_columns();
-        let Some(mut prep) = self
-            .scan
-            .begin_lane_eviction_prep(evict_end, !cols.is_empty())?
+        let Some(mut prep) = self.scan.begin_lane_eviction_prep(
+            self.matcher.bound_state_cells(),
+            evict_end,
+            !cols.is_empty(),
+        )?
         else {
             self.input.ordered.history.sync_pinned_rows(&[], &[])?;
             return Ok(());

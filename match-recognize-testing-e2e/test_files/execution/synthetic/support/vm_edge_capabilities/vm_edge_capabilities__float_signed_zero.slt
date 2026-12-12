@@ -266,6 +266,41 @@ SELECT mn, s, e FROM wp07_ceil MATCH_RECOGNIZE (
 ----
 1 1 2
 
+# CASE_ID: EXS-VME-FLOAT-023
+# NaN forces SUM to reread the two noncontiguous A rows from the winning match.
+query R
+SELECT total FROM wp07_nan MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES SUM(A.v) AS total
+    ONE ROW PER MATCH
+    PATTERN (A B A)
+    DEFINE A AS SUM(A.v) IS NOT NULL, B AS TRUE
+);
+----
+NaN
+
+# CASE_ID: EXS-VME-FLOAT-024
+# Noncontiguous capture and an earlier unqualified SUM(id) reduction alongside
+# NaN SUM(A.v) must roll back the partial reduction, hand off to reread A rows
+# without double-counting, and resume DirectLinear on subsequent finite matches.
+query IIR
+WITH t(id, v) AS (VALUES
+    (1, CAST(1.0 AS DOUBLE)), (2, CAST(10.0 AS DOUBLE)), (3, CAST(2.0 AS DOUBLE)),
+    (4, CAST('NaN' AS DOUBLE)), (5, CAST(10.0 AS DOUBLE)), (6, CAST(1.0 AS DOUBLE)),
+    (7, CAST(3.0 AS DOUBLE)), (8, CAST(10.0 AS DOUBLE)), (9, CAST(4.0 AS DOUBLE))
+)
+SELECT first_id, id_sum, total FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(A.id) AS first_id, SUM(id) AS id_sum, SUM(A.v) AS total
+    ONE ROW PER MATCH
+    PATTERN (A B A)
+    DEFINE A AS SUM(A.v) IS NOT NULL, B AS TRUE
+);
+----
+1 6 3
+4 15 NaN
+7 24 7
+
 statement ok
 SET match_recognize.diagnostics.disable_managed_aggregates = true;
 

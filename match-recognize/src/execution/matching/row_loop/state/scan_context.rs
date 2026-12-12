@@ -284,20 +284,17 @@ impl ScanContext {
     ) -> Result<ScanFrontiers> {
         let lane = self.lane_scan.as_ref().filter(|l| l.candidate_is_live());
         let replay_floor = lane.and_then(LaneScanState::replay_floor);
-        let retention_floor_abs = match (lane, replay_floor) {
-            (Some(lane), Some(floor))
-                if replay_free_pruning && lane.program.exact_capacity =>
-            {
-                Some(lane.incumbent().map_or(floor, |inc| {
-                    floor.max(
-                        inc.end_row
-                            .checked_add(PhysicalRowCount::new(1))
-                            .unwrap_or(floor),
-                    )
-                }))
-            }
-            _ => None,
-        };
+        // Even without a static replay floor, each new Lane winner ends
+        // later than the previous one. PAST LAST can release through the
+        // winner, but must keep any partial extension for the next start.
+        let retention_floor_abs = lane
+            .filter(|lane| replay_free_pruning && lane.program.exact_capacity)
+            .and_then(|lane| {
+                let past_winner = lane
+                    .incumbent()
+                    .and_then(|inc| inc.end_row.checked_add(PhysicalRowCount::new(1)));
+                replay_floor.max(past_winner)
+            });
         ScanFrontiers::try_new_with_replay_floor(
             partition_start,
             candidate_start,

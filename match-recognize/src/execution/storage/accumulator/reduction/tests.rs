@@ -691,7 +691,7 @@ fn wide_contiguous_and_named_reductions_preserve_results() -> Result<()> {
         acc.compact_demand(),
         ClassifierDemand::AllWithCaptures(a.packed_membership_bit().unwrap())
     );
-    // When a DirectRegister satisfies summary 0, only summary 1's edge demand remains.
+    // A named DirectRegister needs runs only if it can fall back to input.
     let reg_plan = ExecutableOutputPlan::try_direct_counts(
         f.schema.as_ref(),
         MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
@@ -716,7 +716,7 @@ fn wide_contiguous_and_named_reductions_preserve_results() -> Result<()> {
     );
     assert_eq!(
         reg_acc.compact_demand_for_registers(|_, _| false),
-        ClassifierDemand::AllWithCaptures(a.packed_membership_bit().unwrap())
+        ClassifierDemand::All
     );
     let base_selected = scan.selected_runs()?.unwrap();
     let mut cap_mem =
@@ -799,7 +799,7 @@ fn offset_edges_resume_inside_long_cycle_words_and_check_cancellation() -> Resul
         let mut scratch = vec![0; summaries.len()];
         let mut chunks = 0;
         let result = loop {
-            let result = state.advance(
+            let result = state.advance::<false>(
                 &mut acc.output,
                 &summaries,
                 &mut scratch,

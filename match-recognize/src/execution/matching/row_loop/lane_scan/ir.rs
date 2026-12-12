@@ -52,7 +52,8 @@ pub(crate) struct LaneScanProgram {
     /// in `PhysicalInterior`.
     pub(crate) sim_dom: Box<[u64]>,
     pub(crate) shadow_masks: ShadowMasks,
-    /// Conservative upper bound on replay lag under `SKIP PAST LAST ROW`.
+    /// Graph bound on replay lag under `SKIP PAST LAST ROW`. For stateful
+    /// scans this assumes runtime policy permits eviction through the winner.
     pub(crate) bounded_replay_lag: Option<usize>,
     pub(super) initial_registers: [u64; MAX_REGISTERS],
     pub(super) register_words: usize,

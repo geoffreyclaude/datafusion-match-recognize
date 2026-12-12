@@ -65,8 +65,8 @@ boundaries. They check retention separately from an upstream sort or window.
 
 Ordered unbounded input requires threshold-safe retention, output without
 `ALL ROWS PER MATCH WITH UNMATCHED ROWS`, and bounded candidate storage—either a
-finite maximum match length or an eligible static `ONE ROW PER MATCH` pattern
-with replay-free pruning and bounded replay lag. For eligible programs, the
+finite maximum match length or an eligible `ONE ROW PER MATCH` pattern
+with `SKIP PAST LAST ROW` and bounded replay lag. For eligible programs, the
 physical matcher propagates its input's emission and boundedness properties, and
 a pushed `LIMIT` promotes incremental unbounded output to `Bounded`. The
 ordinary pipeline—or unpartitioned Halo for finite-length patterns (keyed Halo
@@ -77,9 +77,24 @@ from evicted batches. Unrelated nested columns in the input schema do not block
 eligibility, so adding or removing a nested `PARTITION BY` key or retained
 `FIRST`/`LAST` measure can change whether an unbounded query plans.
 
+For stateful patterns, a Lane scan with proven capacity can release rows through
+its current winner. This requires `DEFINE` to use at least one aggregate and
+keep its state entirely in local registers. The output must also be summarizable
+across batches. With `SKIP PAST LAST ROW`, any later winner ends farther ahead.
+The matcher keeps an unfinished extension for possible retries.
+For example, in `(A B)+`, a failed `B` can make the preceding `A` the next start.
+
+To guarantee bounded memory on an endless stream, every reachable cycle in
+that scan must visit an accepting state. Both `(A B)+` and `B A{4,}` qualify
+with suitable predicates such as `A AS MAX(A.qty) - MIN(A.qty) <= 40`.
+Stateful `A+ B` can wait arbitrarily long for its first `B`, so retries may
+need the entire prefix. Static patterns have separate proofs for skipping
+failed starts. Even with bounded memory, a greedy match can delay output
+until the run ends.
+
 Boundary-only programs, `ALL ROWS PER MATCH WITH UNMATCHED ROWS`, and unbounded
-patterns that lack bounded streaming storage (such as stateful or
-`ALL ROWS PER MATCH` repeats, or overlapping alternations without a bounded
+patterns that lack bounded streaming storage (such as
+`ALL ROWS PER MATCH` repeats or overlapping alternations without a bounded
 replay lag) report that they require infinite memory over an unbounded source. A
 partition key may stay constant forever, so boundary-only retention,
 unmatched-row tracking, or an unprunable live candidate may retain prior rows

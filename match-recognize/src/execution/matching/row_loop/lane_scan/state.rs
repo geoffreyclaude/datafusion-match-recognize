@@ -27,6 +27,7 @@ use crate::execution::matching::ExecutableDirectCountSummary;
 use crate::execution::matching::graph::fallible_vec::filled;
 use crate::execution::matching::path::compact_path_node;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
+use crate::execution::matching::row_loop::vm_scratch::BoundStateCell;
 use crate::execution::matching::selection::AcceptingCandidate;
 use crate::execution::storage::ReductionCarry;
 use crate::execution::storage::history_buffer::SharedHistoryBuffer;
@@ -97,6 +98,10 @@ struct LaneReductionCarries {
     summary_indices: Box<[usize]>,
     folded_through: Box<[AbsoluteRow]>,
     carries: Box<[ReductionCarry]>,
+    /// Tracks `(active, reserve)` when the sole active lane and incumbent slot
+    /// already hold identical carries, avoiding per-row carry copies between
+    /// evictions.
+    sole_incumbent_synced: Option<(usize, usize)>,
     // Declared last so boxed slices drop before releasing the reservation.
     memory: MemoryReservation,
 }
@@ -106,11 +111,18 @@ impl LaneReductionCarries {
         slots: usize,
         start: AbsoluteRow,
         summaries: &[ExecutableDirectCountSummary],
+        bound_cells: &[BoundStateCell],
         mem: &MemoryReservation,
     ) -> Result<Option<Self>> {
         let (mut indices, mut init) = (Vec::new(), Vec::new());
         for (i, s) in summaries.iter().enumerate() {
-            if let Some(spec) = s.reduction().filter(|r| r.managed_aggregate.is_none()) {
+            if let Some(spec) = s.reduction().filter(|r| {
+                r.managed_aggregate.is_none_or(|id| {
+                    !bound_cells
+                        .get(id)
+                        .is_some_and(|c| c.always_has_winning_value(&r.output_type))
+                })
+            }) {
                 indices.push(i);
                 init.push(ReductionCarry::initial(spec)?);
             }
@@ -136,6 +148,7 @@ impl LaneReductionCarries {
             summary_indices: indices.into_boxed_slice(),
             folded_through,
             carries: carries.into_boxed_slice(),
+            sole_incumbent_synced: None,
             memory,
         }))
     }
@@ -144,6 +157,7 @@ impl LaneReductionCarries {
         let w = self.summary_indices.len();
         self.folded_through[dst] = self.folded_through[src];
         self.carries.copy_within(src * w..(src + 1) * w, dst * w);
+        self.sole_incumbent_synced = None;
     }
 
     fn slot_view(&self, slot: usize) -> PreFoldedReductions<'_> {
@@ -166,6 +180,7 @@ pub(crate) struct LaneEvictionPrep {
     evict_end: usize,
     need_pinned: bool,
     slot_pos: usize,
+    tried_share: bool,
     phase: EvictionSlotPhase,
     run_idx: usize,
     fold_row: Option<usize>,
@@ -577,6 +592,7 @@ impl LaneScanState {
     pub(crate) fn begin_eviction_prep(
         &mut self,
         summaries: &[ExecutableDirectCountSummary],
+        bound_cells: &[BoundStateCell],
         evict_end: usize,
         need_pinned: bool,
     ) -> Result<Option<LaneEvictionPrep>> {
@@ -585,8 +601,13 @@ impl LaneScanState {
         };
         if self.reduction_carries.is_none() {
             let n = self.lanes.len();
-            self.reduction_carries =
-                LaneReductionCarries::try_new(n, start, summaries, &self.memory)?;
+            self.reduction_carries = LaneReductionCarries::try_new(
+                n,
+                start,
+                summaries,
+                bound_cells,
+                &self.memory,
+            )?;
         }
         if self.reduction_carries.is_none() && !need_pinned {
             return Ok(None);
@@ -608,6 +629,7 @@ impl LaneScanState {
             evict_end,
             need_pinned,
             slot_pos: 0,
+            tried_share: false,
             phase: EvictionSlotPhase::Fold,
             run_idx: 0,
             fold_row: None,
@@ -656,98 +678,149 @@ impl LaneScanState {
                         let target = target_end.as_u64();
                         if from < target {
                             debug_assert!(target <= usize::MAX as u64);
-                            let w = c.summary_indices.len();
-                            let span_count = if stride == 0 { 1 } else { runs.len() };
-                            while prep.run_idx < span_count {
-                                let (run, rs, re) = if stride == 0 {
-                                    (None, from, target)
-                                } else {
-                                    let run = runs[prep.run_idx];
-                                    let rs = run.first_row().as_u64();
-                                    (Some(run), rs, rs + run.steps().as_u64())
-                                };
-                                if re <= from || rs >= target {
-                                    prep.run_idx += 1;
-                                    budget_spent += 1;
-                                    if budget_spent >= COARSE_WORK_BATCH_SIZE {
-                                        work(budget_spent)?;
-                                        return Ok(false);
+                            // Reuse carries already folded through `target_end` by an
+                            // earlier live slot sharing the same run prefix (e.g. sole
+                            // active lane -> incumbent).
+                            let active_base =
+                                self.active_bank * self.program.capacity.live_lanes;
+                            let shared = if !prep.tried_share {
+                                prep.tried_share = true;
+                                let mut cmp_budget =
+                                    COARSE_WORK_BATCH_SIZE.saturating_sub(budget_spent);
+                                let start_budget = cmp_budget;
+                                let mut found = None;
+                                for prev_pos in 0..prep.slot_pos.min(self.active_len) {
+                                    if cmp_budget == 0 {
+                                        break;
                                     }
-                                    continue;
-                                }
-                                let lo = from.max(rs) as usize;
-                                let hi = target.min(re) as usize;
-                                let at = prep.fold_row.unwrap_or(lo);
-                                if at >= hi {
-                                    prep.run_idx += 1;
-                                    prep.fold_row = None;
-                                    prep.chunk_end = None;
-                                    prep.summary_idx = 0;
-                                    continue;
-                                }
-                                let (b, loc) = history.locate(at)?;
-                                let batch = history.batch(b);
-                                let ce = prep.chunk_end.unwrap_or_else(|| {
-                                    let avail = (hi - at).min(batch.num_rows() - loc);
-                                    let ce = at + avail.min(COARSE_WORK_BATCH_SIZE);
-                                    prep.fold_row = Some(at);
-                                    prep.chunk_end = Some(ce);
-                                    ce
-                                });
-                                let n = ce - at;
-                                let k = prep.summary_idx;
-                                let s = &summaries[c.summary_indices[k]];
-                                let (carry, mem) =
-                                    (&mut c.carries[slot * w + k], &c.memory);
-                                let col =
-                                    batch.column(s.input_column().expect("reduction"));
-                                let mut fold =
-                                    |off, len| carry.update(s, col, off, len, mem);
-                                budget_spent += match (s.symbol_id(), run) {
-                                    (Some(sym), Some(run)) => {
-                                        let (e0, period) = run.edge_and_period(
-                                            &self.program,
-                                            at as u64 - rs,
-                                        )?;
-                                        if period == 1 {
-                                            if e0.symbol_id == sym {
-                                                fold(loc, n)?;
-                                                n.max(1)
-                                            } else {
-                                                1
-                                            }
-                                        } else {
-                                            for o in 0..n {
-                                                let rel = (at + o) as u64 - rs;
-                                                let (e, _) = run.edge_and_period(
-                                                    &self.program,
-                                                    rel,
-                                                )?;
-                                                if e.symbol_id == sym {
-                                                    fold(loc + o, 1)?;
-                                                }
-                                            }
-                                            n.max(1)
-                                        }
+                                    let prev = active_base + prev_pos;
+                                    if c.folded_through[prev] != target_end {
+                                        cmp_budget -= 1;
+                                        continue;
                                     }
-                                    (Some(_), None) => 1,
-                                    (None, _) => {
-                                        fold(loc, n)?;
-                                        n.max(1)
+                                    if stride == 0 {
+                                        cmp_budget -= 1;
+                                        found = Some(prev);
+                                        break;
                                     }
-                                };
-                                prep.summary_idx += 1;
-                                if prep.summary_idx == w {
-                                    prep.fold_row = Some(ce);
-                                    prep.chunk_end = None;
-                                    prep.summary_idx = 0;
+                                    if super::path::same_prefix_through(
+                                        &self.histories[prev * stride
+                                            ..prev * stride
+                                                + self.lanes[prev].history_runs as usize],
+                                        runs,
+                                        target,
+                                        &mut cmp_budget,
+                                    ) {
+                                        found = Some(prev);
+                                        break;
+                                    }
                                 }
+                                budget_spent += start_budget - cmp_budget;
+                                found
+                            } else {
+                                None
+                            };
+                            if let Some(prev) = shared {
+                                c.copy_slot(prev, slot);
+                                if self.active_len == 1
+                                    && prev == active_base
+                                    && slot == self.incumbent_slot
+                                {
+                                    c.sole_incumbent_synced = Some((prev, slot));
+                                }
+                                budget_spent += 1;
+                            } else {
                                 if budget_spent >= COARSE_WORK_BATCH_SIZE {
                                     work(budget_spent)?;
                                     return Ok(false);
                                 }
+                                c.sole_incumbent_synced = None;
+                                let w = c.summary_indices.len();
+                                let span_count = if stride == 0 { 1 } else { runs.len() };
+                                while prep.run_idx < span_count {
+                                    let (run, rs, re) = if stride == 0 {
+                                        (None, from, target)
+                                    } else {
+                                        let run = runs[prep.run_idx];
+                                        let rs = run.first_row().as_u64();
+                                        (Some(run), rs, rs + run.steps().as_u64())
+                                    };
+                                    if re <= from || rs >= target {
+                                        prep.run_idx += 1;
+                                        budget_spent += 1;
+                                        if budget_spent >= COARSE_WORK_BATCH_SIZE {
+                                            work(budget_spent)?;
+                                            return Ok(false);
+                                        }
+                                        continue;
+                                    }
+                                    let lo = from.max(rs) as usize;
+                                    let hi = target.min(re) as usize;
+                                    let at = prep.fold_row.unwrap_or(lo);
+                                    if at >= hi {
+                                        prep.run_idx += 1;
+                                        prep.fold_row = None;
+                                        prep.chunk_end = None;
+                                        prep.summary_idx = 0;
+                                        continue;
+                                    }
+                                    let (b, loc) = history.locate(at)?;
+                                    let batch = history.batch(b);
+                                    let ce = prep.chunk_end.unwrap_or_else(|| {
+                                        let avail = (hi - at).min(batch.num_rows() - loc);
+                                        let ce = at + avail.min(COARSE_WORK_BATCH_SIZE);
+                                        prep.fold_row = Some(at);
+                                        prep.chunk_end = Some(ce);
+                                        ce
+                                    });
+                                    let n = ce - at;
+                                    let k = prep.summary_idx;
+                                    let s = &summaries[c.summary_indices[k]];
+                                    let (carry, mem) =
+                                        (&mut c.carries[slot * w + k], &c.memory);
+                                    let col = batch
+                                        .column(s.input_column().expect("reduction"));
+                                    budget_spent += match (s.symbol_id(), run) {
+                                        (Some(sym), Some(run)) => {
+                                            let mask = run.symbol_chunk_mask(
+                                                &self.program,
+                                                at as u64 - rs,
+                                                n,
+                                                sym,
+                                            )?;
+                                            let full = if n == u64::BITS as usize {
+                                                u64::MAX
+                                            } else {
+                                                (1u64 << n) - 1
+                                            };
+                                            if mask == full {
+                                                carry.update(s, col, loc, n, mem)?;
+                                            } else if mask != 0 {
+                                                carry.update_masked(
+                                                    s, col, loc, n, mask, mem,
+                                                )?;
+                                            }
+                                            n.max(1)
+                                        }
+                                        (Some(_), None) => 1,
+                                        (None, _) => {
+                                            carry.update(s, col, loc, n, mem)?;
+                                            n.max(1)
+                                        }
+                                    };
+                                    prep.summary_idx += 1;
+                                    if prep.summary_idx == w {
+                                        prep.fold_row = Some(ce);
+                                        prep.chunk_end = None;
+                                        prep.summary_idx = 0;
+                                    }
+                                    if budget_spent >= COARSE_WORK_BATCH_SIZE {
+                                        work(budget_spent)?;
+                                        return Ok(false);
+                                    }
+                                }
+                                c.folded_through[slot] = target_end;
                             }
-                            c.folded_through[slot] = target_end;
                         }
                     }
                     prep.phase = EvictionSlotPhase::GatherPins;
@@ -802,6 +875,7 @@ impl LaneScanState {
                         }
                     }
                     prep.slot_pos += 1;
+                    prep.tried_share = false;
                     prep.phase = EvictionSlotPhase::Fold;
                     prep.run_idx = 0;
                     prep.fold_row = None;
@@ -991,8 +1065,11 @@ impl LaneScanState {
                 self.histories
                     .copy_within(from + first..from + end, to + first);
                 self.copy_payload(active, reserve);
-                if let Some(carries) = &mut self.reduction_carries {
+                if let Some(carries) = &mut self.reduction_carries
+                    && carries.sole_incumbent_synced != Some((active, reserve))
+                {
                     carries.copy_slot(active, reserve);
+                    carries.sole_incumbent_synced = Some((active, reserve));
                 }
                 self.lanes[reserve] = lane;
             }

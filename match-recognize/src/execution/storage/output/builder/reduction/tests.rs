@@ -339,3 +339,58 @@ fn seeded_decimal128_avg_carry_overflows_on_legal_high_count_finalization() -> R
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }
+
+#[test]
+fn masked_carry_update_matches_row_by_row_folding() -> Result<()> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+    let memory = MemoryConsumer::new("masked-carry").register(&pool);
+    let sources: Vec<(ArrayRef, DataType)> = vec![
+        (
+            Arc::new(Float64Array::from(vec![
+                Some(f64::INFINITY),
+                Some(2.0),
+                None,
+                Some(-3.5),
+                Some(4.0),
+                Some(f64::NEG_INFINITY),
+                Some(1.0),
+            ])),
+            DataType::Float64,
+        ),
+        (
+            Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50, 60, 70])),
+            DataType::Int64,
+        ),
+    ];
+    for (source, out_ty) in sources {
+        for op in [Op::Count, Op::Sum, Op::Avg, Op::Min, Op::Max] {
+            let output = if op == Op::Count {
+                DataType::Int64
+            } else if op == Op::Avg {
+                DataType::Float64
+            } else {
+                out_ty.clone()
+            };
+            let summary = binding(op, source.data_type().clone(), output);
+            let spec = summary.reduction().unwrap();
+            for mask in [0b010101_u64, 0b101010, 0b011011, 0b101101, 0b111111] {
+                let mut masked = ReductionCarry::initial(spec)?;
+                let mut expected = ReductionCarry::initial(spec)?;
+                masked.update_masked(&summary, &source, 1, 6, mask, &memory)?;
+                for o in 0..6 {
+                    if (mask >> o) & 1 != 0 {
+                        expected.update(&summary, &source, 1 + o, 1, &memory)?;
+                    }
+                }
+                assert_eq!(masked.non_null, expected.non_null);
+                match (masked.value, expected.value) {
+                    (WinningValue::Float64(Some(a)), WinningValue::Float64(Some(b))) => {
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    }
+                    (a, b) => assert_eq!(a, b),
+                }
+            }
+        }
+    }
+    Ok(())
+}

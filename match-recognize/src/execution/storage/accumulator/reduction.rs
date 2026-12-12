@@ -16,8 +16,18 @@
 //! Resumable selected-measure reduction over the final winning rows.
 use super::*;
 use crate::execution::matching::WinningValue;
-use crate::execution::matching::row_loop::lane_scan::CompactSelection;
+use crate::execution::matching::row_loop::lane_scan::{CompactSelection, SymbolFacts};
 use datafusion::arrow::datatypes::DataType;
+
+#[inline]
+fn contiguous_symbol_facts(
+    selected: &CompactSelection<'_>,
+    symbol_id: Option<crate::core::SymbolId>,
+) -> Option<SymbolFacts> {
+    selected
+        .symbol_facts(symbol_id)
+        .filter(|f| f.count == 0 || f.last.as_u64() - f.first.as_u64() + 1 == f.count)
+}
 
 pub(super) type ReadRegister<'a> =
     dyn FnMut(usize, &DataType) -> Option<WinningValue> + 'a;
@@ -133,7 +143,7 @@ impl CompactReductions {
     /// A matching register belongs to the elected Lane. Other reductions use
     /// physical input in classifier order, including excluded pattern rows.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn advance(
+    pub(super) fn advance<const HANDOFF_MISSING_RUNS: bool>(
         &mut self,
         output: &mut OutputBatchBuilder,
         summaries: &[ExecutableDirectCountSummary],
@@ -152,12 +162,24 @@ impl CompactReductions {
             while self.field < summaries.len() && remaining > 0 {
                 let summary = &summaries[self.field];
                 let (finished, work) = if let Some(reduction) = summary.reduction() {
-                    if self.rows == 0
-                        && let Some(id) = reduction.managed_aggregate
-                        && let Some(value) = read_register(id, &reduction.output_type)
+                    let reg = (self.rows == 0)
+                        .then_some(reduction.managed_aggregate)
+                        .flatten();
+                    if let Some(value) =
+                        reg.and_then(|id| read_register(id, &reduction.output_type))
                     {
                         output.set_reduction(self.field, value)?;
                         (true, 1)
+                    } else if HANDOFF_MISSING_RUNS
+                        && reg.is_some()
+                        && selected.runs.is_none()
+                        && contiguous_symbol_facts(selected, summary.symbol_id())
+                            .is_none()
+                    {
+                        // DirectLinear omitted symbol runs optimistically; hand off
+                        // so LaneRunner can replay this match with full runs.
+                        total_work += 1;
+                        return Ok(false);
                     } else {
                         self.reduce_input(
                             output,
@@ -263,9 +285,7 @@ impl CompactReductions {
     ) -> Result<(bool, usize)> {
         // For an unqualified measure the whole winning extent is contiguous.
         // A named capture also suffices if all rows between its endpoints match.
-        let contiguous = selected.symbol_facts(summary.symbol_id()).filter(|f| {
-            f.count == 0 || f.last.as_u64() - f.first.as_u64() + 1 == f.count
-        });
+        let contiguous = contiguous_symbol_facts(selected, summary.symbol_id());
         let column = summary.input_column().expect("bound reduction input");
         let pre_folded = (self.rows == 0)
             .then(|| selected.pre_folded.and_then(|p| p.get(self.field)))

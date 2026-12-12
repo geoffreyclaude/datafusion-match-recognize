@@ -567,6 +567,174 @@ fn sql_mr(part: &str, sel: &str, msr: &str, pat: &str, def: &str) -> String {
     )
 }
 
+const RANGE_DEF: &str = "A AS v IS NOT NULL AND MAX(A.v) - MIN(A.v) <= 40";
+
+#[tokio::test]
+async fn stateful_eviction_keeps_partition_key_register_and_sum() -> Result<()> {
+    let sql = sql_mr(
+        "PARTITION BY flag ",
+        "flag, peak, total",
+        "MAX(A.v) AS peak, SUM(A.v) AS total",
+        "A+",
+        RANGE_DEF,
+    );
+    // Both maxima are in the first evicted batch of their partition.
+    let bs = mk3(
+        (0..2).flat_map(|key| {
+            (0..65_536).map(move |i| (key + 1 + 40 * i64::from(i == 0), key))
+        }),
+        256,
+    )?;
+    let (ctx, _) = ctx_for(false, &bs, &["flag", "ts"], 512 * 1024)?;
+    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let rows = collect(plan.clone(), ctx.task_ctx()).await?;
+    assert_eq!(rows_i64(&rows), [[0, 41, 65_576], [1, 42, 131_112]]);
+    assert!(metrics(&plan).2 > 2);
+    let m = find_mr(&plan).metrics().unwrap();
+    assert_eq!(
+        m.sum_by_name("output.winning_register_values")
+            .unwrap()
+            .as_usize(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stateful_eviction_preserves_float_managed_sum_across_nan() -> Result<()> {
+    // Partition 0 puts +inf in its first evicted batch and -inf at its final
+    // retained row so producing NaN requires both the pre-folded carry and the
+    // retained suffix; partition 1 is finite and forwards from the register.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("flag", DataType::Int64, false),
+        Field::new("price", DataType::Float64, false),
+    ]));
+    let batches: Vec<_> = (0..2_i64)
+        .flat_map(|key| {
+            let schema = schema.clone();
+            (0..256_i64).map(move |b| {
+                let start = key * 65_536 + b * 256;
+                let ts = i64s(start..start + 256);
+                let flag = i64s(std::iter::repeat_n(key, 256));
+                let price = Arc::new(Float64Array::from_iter_values((0..256).map(|j| {
+                    if key == 0 && b == 0 && j == 0 {
+                        f64::INFINITY
+                    } else if key == 0 && b == 255 && j == 255 {
+                        f64::NEG_INFINITY
+                    } else {
+                        1.0
+                    }
+                }))) as ArrayRef;
+                RecordBatch::try_new(schema.clone(), vec![ts, flag, price]).unwrap()
+            })
+        })
+        .collect();
+    let sql = sql_mr(
+        "PARTITION BY flag ",
+        "flag, total",
+        "SUM(A.price) AS total",
+        "A+",
+        "A AS SUM(A.price) IS NOT NULL",
+    );
+    let (ctx, _) = ctx_for(false, &batches, &["flag", "ts"], 512 * 1024)?;
+    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let rows = collect(plan.clone(), ctx.task_ctx()).await?;
+    let mut got: Vec<(i64, f64)> = rows
+        .iter()
+        .flat_map(|b| {
+            let f = b.column(0).as_primitive::<Int64Type>();
+            let t = b.column(1).as_primitive::<Float64Type>();
+            (0..b.num_rows()).map(move |i| (f.value(i), t.value(i)))
+        })
+        .collect();
+    got.sort_by_key(|&(k, _)| k);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].0, 0);
+    assert!(got[0].1.is_nan(), "expected NaN, got {}", got[0].1);
+    assert_eq!(got[1], (1, 65_536.0));
+    assert!(metrics(&plan).2 > 2);
+    let m = find_mr(&plan).metrics().unwrap();
+    assert_eq!(
+        m.sum_by_name("output.winning_register_values")
+            .unwrap()
+            .as_usize(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn short_open_tail_waits_before_evaluating_fallible_define() -> Result<()> {
+    let sql = "WITH input AS (SELECT ts, v / flag AS x FROM t)
+        SELECT cnt FROM input MATCH_RECOGNIZE (
+        ORDER BY ts MEASURES COUNT(*) AS cnt ONE ROW PER MATCH
+        PATTERN (A{2,}) DEFINE A AS ABS(MIN(A.x)) > 0)";
+    // The first row would overflow ABS. Demand the second batch first,
+    // since one row cannot complete this match.
+    for (flag, expected) in [(0, "Divide by zero"), (1, "overflow on abs")] {
+        let bs = mk3([(i64::MIN, 1), (1, flag)], 1)?;
+        let err = run(&bs, &["ts"], sql, 0, false).await.unwrap_err();
+        assert!(
+            err.to_string().contains(expected),
+            "expected {expected}, got {err}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stateful_lane_releases_accepted_prefix_and_retries_failed_rows() -> Result<()> {
+    let sql = sql_mr(
+        "",
+        "cnt, width, f, l",
+        "COUNT(*) AS cnt, MAX(A.v) - MIN(A.v) AS width, FIRST(A.ts) AS f, LAST(A.ts) AS l",
+        "A{4,}",
+        RANGE_DEF,
+    );
+    let bs = mk3((0..131_072).map(|i| (i % 41, 0)), 256)?;
+    let (rows, (_, replayed, advances)) =
+        run(&bs, &["ts"], &sql, 512 * 1024, false).await?;
+    assert_eq!(rows, [[131_072, 40, 0, 131_071]]);
+    assert_eq!(replayed, 0);
+    assert!(advances > 0);
+    assert_eq!(
+        poll_once_and_cancel(&bs, &["ts"], &sql, 512 * 1024).await?,
+        0
+    );
+
+    // The first attempt fails before four rows. Retry at 39, then reuse the
+    // failed extension at 80 as the first row of the next accepted run.
+    for ch in [1, 3, 10] {
+        let values = [0, 39, 40, 41, 79, 80, 119, 119, 119, 119];
+        let bs = mk3(values.map(|v| (v, 0)), ch)?;
+        let (rows, _) = run(&bs, &["ts"], &sql, 0, false).await?;
+        assert_eq!(rows, [[4, 40, 1, 4], [5, 39, 5, 9]], "batch size {ch}");
+    }
+
+    // B fails on the first row of a batch. Retry the preceding A, then
+    // start the next match at the failed B. The last A has no partner.
+    let pairs = sql_mr(
+        "",
+        "cnt, nb, f, l",
+        "COUNT(*) AS cnt, COUNT(B.*) AS nb, FIRST(A.ts) AS f, LAST(B.ts) AS l",
+        "(A B)+",
+        &format!("{RANGE_DEF}, B AS flag = 0"),
+    );
+    let bs = mk3((0..131_072).map(|i| (i % 41, i64::from(i == 65_535))), 255)?;
+    let (rows, (_, replayed, _)) = run(&bs, &["ts"], &pairs, 512 * 1024, false).await?;
+    assert_eq!(
+        rows,
+        [
+            [65_534, 32_767, 0, 65_533],
+            [65_536, 32_768, 65_535, 131_070]
+        ]
+    );
+    // At most the unfinished half of a pair crosses each batch boundary.
+    assert!(replayed <= bs.len(), "replayed {replayed} rows");
+    Ok(())
+}
+
 #[tokio::test]
 async fn bounded_memory_and_zero_replay_on_static_lane_patterns() -> Result<()> {
     const N: usize = 512 * 256;
@@ -1817,6 +1985,12 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
         ("v", i64s([1])),
         ("flag", i64s([1])),
         ("lv", lv),
+        ("s", Arc::new(StringArray::from(vec!["a"]))),
+        ("price", Arc::new(Float64Array::from(vec![1.0]))),
+        (
+            "d",
+            Arc::new(Decimal128Array::from(vec![100]).with_precision_and_scale(12, 2)?),
+        ),
     ])?;
     let sc = seed.schema();
     let ps = |s: &SchemaRef| {
@@ -1834,6 +2008,8 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
     let o4 = "A AS v >= 1, B AS v >= 2, C AS v >= 3, D AS v >= 4";
     let nst = "A AS v = 1 OR v = 3, B AS v = 2 OR v = 3, C AS v = 4";
     let ni = "A AS v = 1 OR v = 4, B AS v = 2 OR v = 4, C AS v = 3";
+    let range_ab = format!("{RANGE_DEF}, B AS v = 2");
+    let range_price = "A AS MAX(A.price) - MIN(A.price) <= 40.0";
     let q = |p, d| sql_mr("", "cnt", "COUNT(*) AS cnt", p, d);
 
     let ab_part = sql_mr(
@@ -1852,6 +2028,25 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
         ("imp_abc", &["ts"], q("A+ B+ C", imp)),
         ("lag1", &["ts"], q("(A+ B) | (A C)", abc)),
         ("rep_ab", &["ts"], q("(A+ B)+", ab)),
+        ("stateful", &["ts"], q("A{4,}", RANGE_DEF)),
+        ("stateful_pair", &["ts"], q("(A B)+", &range_ab)),
+        ("stateful_prefix", &["ts"], q("B A+", &range_ab)),
+        (
+            "float_measure",
+            &["ts"],
+            sql_mr("", "peak", "MAX(A.price) AS peak", "A+", range_price),
+        ),
+        (
+            "decimal_measure",
+            &["ts"],
+            sql_mr(
+                "",
+                "total",
+                "SUM(A.d) AS total",
+                "A+",
+                "A AS SUM(A.d) <= 40",
+            ),
+        ),
     ] {
         let ctx = stream_ctx(&sc, ps(&sc), sort, 0, false)?.0;
         let mr = find_mr(&ctx.sql(&sql).await?.create_physical_plan().await?);
@@ -1886,6 +2081,32 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
         ("lv_e", false, &["ts"], lv_e),
         ("lv_p", false, &["lv", "ts"], lv_p),
         ("off", true, &["ts"], q("A+ B", ab)),
+        ("stateful_off", true, &["ts"], q("A{4,}", RANGE_DEF)),
+        (
+            "stateful_overlap",
+            false,
+            &["ts"],
+            q("A{4,}", RANGE_DEF).replace("PAST LAST ROW", "TO NEXT ROW"),
+        ),
+        ("stateful_suffix", false, &["ts"], q("A{4,} B", &range_ab)),
+        (
+            "start_read",
+            false,
+            &["ts"],
+            q("A+", "A AS MAX(A.v) - FIRST(v) <= 40"),
+        ),
+        (
+            "navigation",
+            false,
+            &["ts"],
+            q("A+", "A AS LAST(A.v, 1) IS NULL OR v >= LAST(A.v, 1)"),
+        ),
+        (
+            "retained_row",
+            false,
+            &["ts"],
+            q("A+", "A AS MAX(A.s) <= 'z'"),
+        ),
     ] {
         let ic = stream_ctx(&sc, ps(&sc), sort, 0, off)?.0;
         let lim_err = ic
@@ -2072,6 +2293,11 @@ finite/ov_abc => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
 finite/imp_abc => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
 finite/lag1 => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
 finite/rep_ab => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/stateful => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/stateful_pair => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/stateful_prefix => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/float_measure => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/decimal_measure => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
 infinite/alt1 => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
 infinite/alt2 => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
 infinite/perm => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
@@ -2082,6 +2308,12 @@ infinite/all_rows => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(in
 infinite/lv_e => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
 infinite/lv_p => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
 infinite/off => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/stateful_off => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/stateful_overlap => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/stateful_suffix => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/start_read => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/navigation => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/retained_row => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
 halo/fixed_ab => halo=true bound=Unbounded(finite)
 halo/unbounded_ap_b => halo=false bound=Unbounded(finite)
 stream/limit_10 => fetch=Some(10) bound=Bounded rows_ok=true prod<=324=true replay=0/0 floor=>0 post_reserved=0

@@ -267,11 +267,12 @@ impl<'a> ClosedDirectDriver<'a> {
         let cursor = DirectLinearCursor::new(program, start_state, global_offset)?;
         // Named skip targets need only the accepted first/last occurrence.
         // Row output may still demand runs independently of this projection.
+        // Optimistically omit runs for register-backed reductions that only
+        // decline on NaN or decimal overflow; `try_publish_bound_winner` hands
+        // off those rare winners to `LaneRunner` with full symbol runs.
         let cells = matcher.bound_state_cells();
         let base_demand = accumulator.compact_demand_for_registers(|id, ty| {
-            cells
-                .get(id)
-                .is_some_and(|c| c.always_has_winning_value(ty))
+            cells.get(id).is_some_and(|c| c.may_have_winning_value(ty))
         });
         let mut classifier_demand = match after_match_skip {
             ResolvedAfterMatchSkip::ToFirst { symbol_id, .. }

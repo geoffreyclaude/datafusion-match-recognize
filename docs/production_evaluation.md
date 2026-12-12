@@ -55,7 +55,7 @@ own [boundary and owner requirements](runtime/streaming.md#deferred-handoff).
 
 Unbounded sources require threshold-safe retention, output without
 `ALL ROWS PER MATCH WITH UNMATCHED ROWS`, bounded candidate storage—either a
-finite maximum match length or an eligible replay-free static
+finite maximum match length or an eligible replay-free
 `ONE ROW PER MATCH` / `SKIP PAST LAST ROW` pattern over flat (non-nested)
 partition-key and retained `FIRST`/`LAST` types with bounded replay lag—and a
 surrounding plan that can stream (see

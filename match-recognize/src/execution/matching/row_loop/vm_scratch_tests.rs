@@ -666,6 +666,8 @@ fn winning_register_values_preserve_nulls_and_decline_inexact_results() {
         AggregateValueSource::Register { slot: 0 },
         Some(1),
     );
+    assert!(integer.always_has_winning_value(&DataType::Int64));
+    assert!(integer.may_have_winning_value(&DataType::Int64));
     assert_eq!(
         integer.winning_value(&[42, 0], &DataType::Int64),
         Some(WinningValue::Int64(None))
@@ -676,6 +678,17 @@ fn winning_register_values_preserve_nulls_and_decline_inexact_results() {
     );
     assert_eq!(integer.winning_value(&[42, 1], &DataType::Float64), None);
 
+    let float = bind(
+        DataType::Float64,
+        AggregateValueSource::Register { slot: 0 },
+    );
+    assert!(!float.always_has_winning_value(&DataType::Float64));
+    assert!(float.may_have_winning_value(&DataType::Float64));
+    assert_eq!(
+        float.winning_value(&[f64::NAN.to_bits()], &DataType::Float64),
+        None
+    );
+
     let avg = bind(
         DataType::Float64,
         AggregateValueSource::Avg {
@@ -683,6 +696,8 @@ fn winning_register_values_preserve_nulls_and_decline_inexact_results() {
             count_slot: 1,
         },
     );
+    assert!(!avg.always_has_winning_value(&DataType::Float64));
+    assert!(avg.may_have_winning_value(&DataType::Float64));
     assert_eq!(
         avg.winning_value(&[9.0_f64.to_bits(), 2], &DataType::Float64),
         Some(WinningValue::Float64(Some(4.5)))
@@ -693,6 +708,15 @@ fn winning_register_values_preserve_nulls_and_decline_inexact_results() {
     );
 
     let output = DataType::Decimal128(14, 6);
+    let decimal = bind(
+        output.clone(),
+        AggregateValueSource::RegisterD128 { slot: 0 },
+    );
+    let (lo, hi) = i128_words(10_i128.pow(14));
+    assert!(!decimal.always_has_winning_value(&output));
+    assert!(decimal.may_have_winning_value(&output));
+    assert_eq!(decimal.winning_value(&[lo, hi], &output), None);
+
     let avg = bind(
         output.clone(),
         AggregateValueSource::AvgDecimal128 {
@@ -701,6 +725,8 @@ fn winning_register_values_preserve_nulls_and_decline_inexact_results() {
             scale_factor: 10_000,
         },
     );
+    assert!(!avg.always_has_winning_value(&output));
+    assert!(avg.may_have_winning_value(&output));
     let (lo, hi) = i128_words(-511);
     assert_eq!(
         avg.winning_value(&[lo, hi, 3], &output),

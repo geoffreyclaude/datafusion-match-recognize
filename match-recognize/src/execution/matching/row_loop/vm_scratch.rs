@@ -99,19 +99,29 @@ impl BoundStateCell {
     }
 
     /// Whether [`Self::winning_value`] always returns `Some` for any register frame.
+    /// NaN and decimal overflow require the original rows and their symbol runs.
     pub(crate) fn always_has_winning_value(&self, output_type: &DataType) -> bool {
         self.output_type == *output_type
-            && matches!(
-                (&self.source, output_type),
-                (
-                    BoundStateSource::Register { .. },
-                    DataType::Int32 | DataType::Int64 | DataType::Float64
-                ) | (BoundStateSource::Avg { .. }, DataType::Float64)
-                    | (
-                        BoundStateSource::RegisterD128 { .. },
+            && matches!(self.source, BoundStateSource::Register { .. })
+            && matches!(output_type, DataType::Int32 | DataType::Int64)
+    }
+
+    /// Whether [`Self::winning_value`] can decode a value from registers for
+    /// `output_type`, falling back only on `NaN` or decimal precision overflow.
+    pub(crate) fn may_have_winning_value(&self, output_type: &DataType) -> bool {
+        self.always_has_winning_value(output_type)
+            || (self.output_type == *output_type
+                && matches!(
+                    (&self.source, output_type),
+                    (
+                        BoundStateSource::Register { .. } | BoundStateSource::Avg { .. },
+                        DataType::Float64
+                    ) | (
+                        BoundStateSource::RegisterD128 { .. }
+                            | BoundStateSource::AvgDecimal128 { .. },
                         DataType::Decimal128(..)
                     )
-            )
+                ))
     }
 
     /// Decode a physically matched aggregate from the elected lane. A missing

@@ -230,6 +230,7 @@ impl PartitionScan {
 
     pub(in crate::execution) fn begin_lane_eviction_prep(
         &mut self,
+        bound_cells: &[crate::execution::matching::row_loop::vm_scratch::BoundStateCell],
         evict_end: usize,
         need_pinned: bool,
     ) -> Result<Option<crate::execution::matching::row_loop::lane_scan::LaneEvictionPrep>>
@@ -245,6 +246,7 @@ impl PartitionScan {
         };
         lane.begin_eviction_prep(
             self.accumulator.direct_summaries(),
+            bound_cells,
             evict_end,
             need_pinned,
         )

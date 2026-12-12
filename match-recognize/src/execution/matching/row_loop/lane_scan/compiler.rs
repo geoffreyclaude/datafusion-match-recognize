@@ -476,14 +476,29 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
     )?;
     lane.direct_open_head_exit_mask =
         compute_direct_open_head_exit_mask(&lane, compiled, relationships);
-    if all_static
-        && exact_capacity
+    if exact_capacity
         && compiled.min_match_rows() > 0
         && !boundary_anchors.requires_partition_end()
     {
-        let replay_lag =
-            analyze_replay_lag(compiled, relationships, facts.greedy_prefix_mask, true)?;
-        lane.attach_replay_lag(replay_lag, source_relative_limit_bytes);
+        if all_static {
+            let replay_lag = analyze_replay_lag(
+                compiled,
+                relationships,
+                facts.greedy_prefix_mask,
+                true,
+            )?;
+            lane.attach_replay_lag(replay_lag, source_relative_limit_bytes);
+        } else if lane.cycles.iter().all(|cycle| {
+            cycle.iter().any(|&id| {
+                let edge = lane.transitions.sealed_edge(id as usize);
+                lane.closure_accepting[edge.next_state_id.index()].is_some()
+            })
+        }) {
+            // Exact stateful Lane records every reachable cycle as a simple
+            // cycle. If each visits an accepting state, a path cannot revisit
+            // any state without advancing the winner, even across batches.
+            lane.bounded_replay_lag = Some(lane.closure_accepting.len());
+        }
     }
     if facts.allow_optional_probe_remap {
         lane.seal_static_probe_remap(compiled, source_relative_limit_bytes)?;

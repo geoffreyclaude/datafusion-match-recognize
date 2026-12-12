@@ -52,6 +52,46 @@ enum LanePathBlock {
     Cycle(u32),
 }
 
+/// Whether two contiguous compressed run slices produce identical edges on
+/// `[first_row, end)` within `*budget` run comparisons. Returns `false` if the
+/// prefixes differ or `*budget` is exhausted.
+pub(super) fn same_prefix_through(
+    a: &[LanePathRun],
+    b: &[LanePathRun],
+    end: u64,
+    budget: &mut usize,
+) -> bool {
+    for (i, (&ra, &rb)) in a.iter().zip(b.iter()).enumerate() {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let ra_start = ra.first_row.as_u64();
+        let rb_start = rb.first_row.as_u64();
+        if ra_start >= end && rb_start >= end {
+            return true;
+        }
+        if ra.block != rb.block
+            || ra.start_phase != rb.start_phase
+            || ra_start != rb_start
+        {
+            return false;
+        }
+        let ra_end = ra_start + ra.steps.as_u64();
+        let rb_end = rb_start + rb.steps.as_u64();
+        if ra_end >= end && rb_end >= end {
+            return true;
+        }
+        if ra.steps != rb.steps {
+            return false;
+        }
+        if i + 1 == a.len() || i + 1 == b.len() {
+            return ra_end >= end && rb_end >= end;
+        }
+    }
+    a.is_empty() && b.is_empty()
+}
+
 /// One checked compressed-history run in a fixed-stride lane history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LanePathRun {
@@ -95,6 +135,68 @@ impl LanePathRun {
             }
         };
         Ok((graph.transitions.sealed_edge(id as usize), period))
+    }
+
+    /// Chunk-relative `u64` bitmask of rows in `[offset, offset + len)`
+    /// (`len <= 64`) whose edge matches `sym`.
+    pub(super) fn symbol_chunk_mask(
+        &self,
+        graph: &LaneScanProgram,
+        offset: u64,
+        len: usize,
+        sym: crate::core::SymbolId,
+    ) -> Result<u64> {
+        debug_assert!(len <= u64::BITS as usize);
+        if len == 0 {
+            return Ok(0);
+        }
+        let full = if len == u64::BITS as usize {
+            u64::MAX
+        } else {
+            (1u64 << len) - 1
+        };
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.steps.as_u64())
+        {
+            return Err(invalid("lane cursor outside run"));
+        }
+        match self.block {
+            LanePathBlock::Edge(id) => Ok(
+                if graph.transitions.sealed_edge(id as usize).symbol_id == sym {
+                    full
+                } else {
+                    0
+                },
+            ),
+            LanePathBlock::Cycle(cycle) => {
+                let word = &graph.cycles[cycle as usize];
+                let period = word.len();
+                let mut phase = periodic_phase(self.start_phase, offset, period as u32)?;
+                let mut mask = 0u64;
+                let sample = period.min(len);
+                for bit in 0..sample {
+                    if graph
+                        .transitions
+                        .sealed_edge(word[phase] as usize)
+                        .symbol_id
+                        == sym
+                    {
+                        mask |= 1u64 << bit;
+                    }
+                    phase += 1;
+                    if phase == period {
+                        phase = 0;
+                    }
+                }
+                let mut stride = sample;
+                while stride < len {
+                    mask |= mask << stride;
+                    stride <<= 1;
+                }
+                Ok(mask & full)
+            }
+        }
     }
 
     pub(crate) fn repeated_edge(
@@ -447,5 +549,39 @@ pub(crate) mod tests {
         for (start, len) in [(0, 0), (1, 1), (2, 2), (u32::MAX, u32::MAX)] {
             assert!(periodic_phase(start, u64::MAX, len).is_err());
         }
+    }
+
+    #[test]
+    fn prefix_comparison_respects_budget_and_chunk_mask_tiles_periods() {
+        let runs: Vec<_> = (0..100)
+            .map(|i| LanePathRun::edge(i % 2, AbsoluteRow::new(i as u64)))
+            .collect();
+        let mut small = 16;
+        assert!(!same_prefix_through(&runs, &runs, 100, &mut small));
+        assert_eq!(small, 0);
+        let mut enough = 100;
+        assert!(same_prefix_through(&runs, &runs, 100, &mut enough));
+        assert_eq!(enough, 0);
+
+        let graph = repeated_pair_graph();
+        let sym0 = graph
+            .transitions
+            .sealed_edge(graph.cycles[0][0] as usize)
+            .symbol_id;
+        let run = LanePathRun {
+            block: LanePathBlock::Cycle(0),
+            start_phase: 0,
+            steps: PhysicalRowCount::new(128),
+            first_row: AbsoluteRow::ZERO,
+        };
+        assert_eq!(
+            run.symbol_chunk_mask(&graph, 0, 64, sym0).unwrap(),
+            0x5555_5555_5555_5555
+        );
+        assert_eq!(
+            run.symbol_chunk_mask(&graph, 1, 64, sym0).unwrap(),
+            0xAAAA_AAAA_AAAA_AAAA
+        );
+        assert_eq!(run.symbol_chunk_mask(&graph, 0, 5, sym0).unwrap(), 0b10101);
     }
 }

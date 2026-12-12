@@ -153,6 +153,41 @@ impl ReductionCarry {
         rows: usize,
         memory: &MemoryReservation,
     ) -> Result<()> {
+        self.update_span::<false>(field, source, first, rows, u64::MAX, memory)
+    }
+
+    pub(crate) fn update_masked(
+        &mut self,
+        field: &ExecutableDirectCountSummary,
+        source: &ArrayRef,
+        first: usize,
+        rows: usize,
+        mask: u64,
+        memory: &MemoryReservation,
+    ) -> Result<()> {
+        if rows == 0 || mask == 0 {
+            return Ok(());
+        }
+        if rows > u64::BITS as usize {
+            return internal_err!("masked reduction span exceeds 64 rows");
+        }
+        let valid_bits = if rows == u64::BITS as usize {
+            u64::MAX
+        } else {
+            (1u64 << rows) - 1
+        };
+        self.update_span::<true>(field, source, first, rows, mask & valid_bits, memory)
+    }
+
+    fn update_span<const MASKED: bool>(
+        &mut self,
+        field: &ExecutableDirectCountSummary,
+        source: &ArrayRef,
+        first: usize,
+        rows: usize,
+        mask: u64,
+        memory: &MemoryReservation,
+    ) -> Result<()> {
         let spec = field.reduction().expect("bound reduction");
         if source.data_type() != &spec.input_type
             || first.checked_add(rows).is_none_or(|end| end > source.len())
@@ -163,8 +198,18 @@ impl ReductionCarry {
         let op = spec.op;
         macro_rules! fold_p {
             ($c:expr, $out:ty, $in:ty, $f:expr) => {{
-                let accepted =
-                    fold::<$out, $in>($c, op, source.as_primitive::<$in>(), range, $f);
+                let accepted = if MASKED {
+                    fold_masked::<$out, $in>(
+                        $c,
+                        op,
+                        source.as_primitive::<$in>(),
+                        first,
+                        mask,
+                        $f,
+                    )
+                } else {
+                    fold::<$out, $in>($c, op, source.as_primitive::<$in>(), range, $f)
+                };
                 if op == Op::Avg {
                     self.non_null += accepted;
                 }
@@ -173,11 +218,15 @@ impl ReductionCarry {
         match (op, &mut self.value, source.data_type()) {
             (Op::Count, WinningValue::Int64(carry), _) => {
                 // Admitted columns have physical validity. Count bits without copying.
-                let valid = source.nulls().map_or(rows, |n| {
-                    n.inner()
-                        .inner()
-                        .count_set_bits_offset(n.offset() + first, rows)
-                });
+                let valid = if MASKED {
+                    count_valid_masked(source.nulls(), first, mask)
+                } else {
+                    source.nulls().map_or(rows, |n| {
+                        n.inner()
+                            .inner()
+                            .count_set_bits_offset(n.offset() + first, rows)
+                    })
+                };
                 *carry = Some(carry.unwrap_or(0).checked_add(valid as i64).ok_or_else(
                     || {
                         DataFusionError::ResourcesExhausted(
@@ -255,16 +304,22 @@ impl ReductionCarry {
                 };
                 match source.data_type() {
                     DataType::Float64 => {
-                        visit_valid(
-                            source.as_primitive::<Float64Type>(),
-                            range,
-                            &mut add,
-                        )?;
+                        let array = source.as_primitive::<Float64Type>();
+                        if MASKED {
+                            visit_valid_masked(array, first, mask, &mut add)?;
+                        } else {
+                            visit_valid(array, range, &mut add)?;
+                        }
                     }
                     DataType::Float32 => {
-                        visit_valid(source.as_primitive::<Float32Type>(), range, |v| {
-                            add(f64::from(v))
-                        })?;
+                        let array = source.as_primitive::<Float32Type>();
+                        if MASKED {
+                            visit_valid_masked(array, first, mask, |v| {
+                                add(f64::from(v))
+                            })?;
+                        } else {
+                            visit_valid(array, range, |v| add(f64::from(v)))?;
+                        }
                     }
                     _ => unreachable!("matched Float64 or Float32 source"),
                 }
@@ -553,6 +608,82 @@ fn fold<T: ArrowPrimitiveType, I: ArrowPrimitiveType>(
             0
         }
         (Op::Count, _) => unreachable!("fold only handles Sum, Avg, Min, and Max"),
+    }
+}
+
+fn count_valid_masked(nulls: Option<&NullBuffer>, first: usize, mut mask: u64) -> usize {
+    let Some(nulls) = nulls else {
+        return mask.count_ones() as usize;
+    };
+    let mut valid = 0usize;
+    while mask != 0 {
+        let offset = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        valid += usize::from(nulls.is_valid(first + offset));
+    }
+    valid
+}
+
+fn visit_valid_masked<T: ArrowPrimitiveType>(
+    input: &PrimitiveArray<T>,
+    first: usize,
+    mut mask: u64,
+    mut f: impl FnMut(T::Native) -> Result<()>,
+) -> Result<()> {
+    let values = input.values();
+    let nulls = input.nulls();
+    while mask != 0 {
+        let offset = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let idx = first + offset;
+        if nulls.is_none_or(|n| n.is_valid(idx)) {
+            f(values[idx])?;
+        }
+    }
+    Ok(())
+}
+
+fn fold_masked<T: ArrowPrimitiveType, I: ArrowPrimitiveType>(
+    out_carry: &mut Option<T::Native>,
+    op: Op,
+    input: &PrimitiveArray<I>,
+    first: usize,
+    mask: u64,
+    convert: impl Fn(I::Native) -> T::Native,
+) -> u64 {
+    match op {
+        Op::Sum | Op::Avg => {
+            let mut acc = out_carry.unwrap_or(T::Native::ZERO);
+            let mut count = 0u64;
+            let _ = visit_valid_masked(input, first, mask, |raw| {
+                acc = acc.add_wrapping(convert(raw));
+                count += 1;
+                Ok(())
+            });
+            if count != 0 {
+                *out_carry = Some(acc);
+            }
+            count
+        }
+        Op::Min | Op::Max => {
+            let ordering = if op == Op::Min {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+            let mut carry = *out_carry;
+            let _ = visit_valid_masked(input, first, mask, |raw| {
+                let v = convert(raw);
+                carry = Some(match carry {
+                    Some(prior) if v.compare(prior) != ordering => prior,
+                    _ => v,
+                });
+                Ok(())
+            });
+            *out_carry = carry;
+            0
+        }
+        Op::Count => unreachable!("fold_masked only handles Sum, Avg, Min, and Max"),
     }
 }
 

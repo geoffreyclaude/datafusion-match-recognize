@@ -123,7 +123,7 @@ impl MatchAccumulator {
     }
 
     /// Demand for `ClosedDirectDriver`, omitting symbol history for summaries
-    /// unconditionally satisfied from the winner's register frame.
+    /// satisfied from the winner's register frame.
     pub(crate) fn compact_demand_for_registers(
         &self,
         has_register_value: impl Fn(usize, &datafusion::arrow::datatypes::DataType) -> bool,
@@ -140,8 +140,11 @@ impl MatchAccumulator {
         for summary in summaries.iter() {
             if let Some(red) = summary.reduction()
                 && let Some(id) = red.managed_aggregate
-                && has_register_value(id, &red.output_type)
             {
+                // A named fallback needs the runs. Updating captures on
+                // every row would only help when register forwarding fails.
+                needs_runs |= summary.symbol_id().is_some()
+                    && !has_register_value(id, &red.output_type);
                 continue;
             }
             let offset_edge = summary.edge().is_some_and(|e| e.logical_offset > 0);
@@ -516,7 +519,7 @@ impl MatchAccumulator {
             let result: Result<bool> = (|| {
                 let work_units = if needs_reduction_pass {
                     let mut state = CompactReductions::default();
-                    let (finished, units) = state.advance(
+                    let (finished, units) = state.advance::<true>(
                         &mut self.output,
                         summaries,
                         scratch,
@@ -667,7 +670,7 @@ impl MatchAccumulator {
             else {
                 unreachable!("bound selected reductions")
             };
-            let (finished, _) = state.advance(
+            let (finished, _) = state.advance::<false>(
                 &mut self.output,
                 summaries,
                 scratch,

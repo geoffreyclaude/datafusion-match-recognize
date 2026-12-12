@@ -303,19 +303,18 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
     pub(super) fn drive_window(&mut self) -> Result<ComputeStep> {
         let variant = self.variant();
         let lane_program = variant.enabled_lane_scan_program(self.matcher);
-        // Keep closed heads and non-replay-free heads on `DirectLinear`. On open
-        // replay-free heads, keep bounded-length patterns (resolving starts at
-        // least `max_match_rows` before `batch_span_end` without double-scanning)
-        // and disjoint static `P{m,} T`-shape programs on `DirectLinear`, while
-        // unfinished tails hand off cleanly to `LaneRunner`.
+        // DirectLinear resolves in-batch stateful matches. Lane rescans an
+        // unfinished prefix once at handoff, then resumes across batches.
+        // Static replay-free scans need Lane's per-row floor tracking
+        // unless a bound or disjoint exit suffices.
         let supports_direct = lane_program.is_some_and(|program| {
             program.supports_direct_loop()
                 && !program.requires_partition_end()
                 && (self.setup.final_flush
                     || !self.replay_free_pruning_active()
                     || variant.automaton().max_match_rows().is_some()
-                    || (program.direct_open_head_exit_mask != 0
-                        && self.matcher.program.is_purely_static_skippable()))
+                    || !self.matcher.program.is_purely_static_skippable()
+                    || program.direct_open_head_exit_mask != 0)
         });
         self.inline_only &= !self.matcher.program.config().compact_paths_disabled
             && self.min_match_rows != 0
@@ -638,6 +637,9 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
     fn can_seed_short_open_tail_into_lane(&self) -> bool {
         !self.setup.final_flush
             && self.replay_free_pruning_active()
+            // Stateful scans cannot retire an incomplete prefix. Preserve
+            // demand timing for fallible predicates until more rows arrive.
+            && self.matcher.program.is_purely_static_skippable()
             && !self.matcher.program.config().replay_free_advance_disabled
             && self.row_idx < self.end_row
             && self.row_idx < self.read_end_row
